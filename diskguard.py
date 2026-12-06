@@ -323,7 +323,8 @@ def age_days(ts: float, now: float | None = None) -> float:
 
 def notify(title: str, message: str) -> None:
     script = f"display notification {json.dumps(message)} with title {json.dumps(title)}"
-    run(["osascript", "-e", script], check=False, timeout=10)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        run(["osascript", "-e", script], check=False, timeout=10)
 
 
 @dataclasses.dataclass
@@ -435,26 +436,29 @@ def worktree_last_activity(path: Path) -> float:
         gitdir = _gitfile_gitdir(gitdir_file)
         if gitdir is not None:
             for name in ("HEAD", "logs/HEAD"):
-                p = gitdir / name
-                if p.exists():
-                    stamps.append(p.stat().st_mtime)
+                with contextlib.suppress(FileNotFoundError):
+                    stamps.append((gitdir / name).stat().st_mtime)
     return max(stamps)
 
 
 DISPOSABLE_IGNORED_FILES = {".DS_Store", ".coverage", "coverage.xml"}
-DISPOSABLE_IGNORED_SUFFIXES = (".pyc", ".pyo")
+DISPOSABLE_IGNORED_FILE_SUFFIXES = (".pyc", ".pyo")
+DISPOSABLE_IGNORED_DIRS = {"htmlcov"}
+DISPOSABLE_IGNORED_DIR_SUFFIXES = (".egg-info",)
 
 
 def _is_disposable_ignored(entry_path: Path) -> bool:
-    if is_regenerable_dir(entry_path):
-        return True
-    return (
-        not entry_path.is_symlink()
-        and entry_path.is_file()
-        and (
-            entry_path.name in DISPOSABLE_IGNORED_FILES
-            or entry_path.name.endswith(DISPOSABLE_IGNORED_SUFFIXES)
+    if entry_path.is_symlink():
+        return False
+    name = entry_path.name
+    if entry_path.is_dir():
+        return (
+            is_regenerable_dir(entry_path)
+            or name in DISPOSABLE_IGNORED_DIRS
+            or name.endswith(DISPOSABLE_IGNORED_DIR_SUFFIXES)
         )
+    return entry_path.is_file() and (
+        name in DISPOSABLE_IGNORED_FILES or name.endswith(DISPOSABLE_IGNORED_FILE_SUFFIXES)
     )
 
 
@@ -552,7 +556,12 @@ def agent_worktrees(cwds: set[Path], now: float) -> Iterator[WorktreeState]:
         for wt in list_worktrees(repo):
             if wt.path == repo or not is_agent_worktree(wt.path) or not wt.path.exists():
                 continue
-            yield classify_worktree(repo, wt, cwds, now)
+            try:
+                yield classify_worktree(repo, wt, cwds, now)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                yield WorktreeState(repo, wt, "unsafe", 0.0, f"cannot inspect: {exc}")
 
 
 def sweep_agent_worktrees(dry_run: bool) -> Result:
@@ -716,6 +725,21 @@ def tracked_repo_activity(project: Path) -> float | None:
     return worktree_last_activity(top)
 
 
+def _artifact_is_stale(art: Path, cwds: set[Path], now: float) -> bool:
+    if not regenerable_evidence(art):
+        return False
+    if age_days(project_last_activity(art), now) < CFG.artifact_idle_days:
+        return False
+    parent_r = _resolve(art.parent)
+    if any(is_within(c, parent_r) for c in cwds):
+        return False
+    if REGENERABLE[art.name]:
+        repo_ts = tracked_repo_activity(art.parent)
+        if repo_ts is not None and age_days(repo_ts, now) < CFG.artifact_idle_days:
+            return False
+    return True
+
+
 def sweep_stale_artifacts(dry_run: bool) -> Result:
     """Delete regenerable build/tool output in projects idle for artifact_idle_days.
     Dependency dirs (.venv, node_modules, target, ...) inside a tracked part of a
@@ -725,24 +749,22 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
     cwds = {_resolve(c) for c in process_cwds()}
     now = time.time()
     for art in find_regenerable(CFG.scan_roots):
-        if not regenerable_evidence(art):
+        try:
+            stale = _artifact_is_stale(art, cwds, now)
+        except FileNotFoundError:
+            continue
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            res.skipped += 1
+            res.notes.append(f"kept {art}: cannot inspect: {exc}")
+            continue
+        if not stale:
             res.skipped += 1
             continue
-        if age_days(project_last_activity(art), now) < CFG.artifact_idle_days:
-            res.skipped += 1
-            continue
-        parent_r = _resolve(art.parent)
-        if any(is_within(c, parent_r) for c in cwds):
-            res.skipped += 1
-            continue
-        if REGENERABLE[art.name]:
-            repo_ts = tracked_repo_activity(art.parent)
-            if repo_ts is not None and age_days(repo_ts, now) < CFG.artifact_idle_days:
-                res.skipped += 1
-                continue
         if not dry_run:
             try:
                 remove_tree(art)
+            except FileNotFoundError:
+                continue
             except OSError as exc:
                 res.notes.append(f"failed {art}: {exc}")
                 continue
@@ -837,7 +859,10 @@ def cache_over_cap(path: Path | None, cap_gib: float) -> bool:
 def tool_output_path(cmd: list[str]) -> Path | None:
     if not have(cmd[0]):
         return None
-    r = run(cmd, check=False, timeout=30)
+    try:
+        r = run(cmd, check=False, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
     out = r.stdout.strip()
     return Path(out) if r.returncode == 0 and out else None
 
@@ -845,12 +870,11 @@ def tool_output_path(cmd: list[str]) -> Path | None:
 def docker_up() -> bool:
     if not have("docker"):
         return False
-    return (
-        run(
-            ["docker", "info", "--format", "{{.ServerVersion}}"], check=False, timeout=15
-        ).returncode
-        == 0
-    )
+    try:
+        r = run(["docker", "info", "--format", "{{.ServerVersion}}"], check=False, timeout=15)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0
 
 
 def sweep_caches(dry_run: bool) -> Result:
@@ -1131,7 +1155,7 @@ class TreeScan:
     entries: list[str]  # paths relative to the archived path's parent, tar order
     excluded: list[str]  # regenerable subtrees left out (same relative form)
     bytes: int
-    newest_change: float  # max mtime/ctime over every archived entry
+    fingerprint: dict[str, tuple[int, int, int, int, int]]  # entry -> mode, ino, size, mtime, ctime
     problems: list[str]  # reasons the path must not be archived-and-deleted
 
 
@@ -1140,12 +1164,19 @@ def scan_tree(path: Path, *, include_regenerable: bool) -> TreeScan:
     Regenerable dirs are excluded only with the same evidence the sweep needs,
     so a data directory that happens to be called `target` is archived."""
     parent = path.parent
-    scan = TreeScan([], [], 0, 0.0, [])
+    scan = TreeScan([], [], 0, {}, [])
 
     def add(p: Path, st: os.stat_result) -> None:
-        scan.entries.append(str(p.relative_to(parent)))
+        rel = str(p.relative_to(parent))
+        scan.entries.append(rel)
         scan.bytes += st.st_blocks * 512
-        scan.newest_change = max(scan.newest_change, st.st_mtime, st.st_ctime)
+        scan.fingerprint[rel] = (
+            st.st_mode,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+        )
 
     try:
         root_st = path.lstat()
@@ -1330,7 +1361,7 @@ def archive_one(path: Path, *, keep: bool, dry_run: bool, include_regenerable: b
         return True
     # Anything written since tar started may be missing from (or torn in) the archive.
     after = scan_tree(path, include_regenerable=include_regenerable)
-    if after.problems or after.newest_change > scan.newest_change or after.entries != scan.entries:
+    if after.problems or after.fingerprint != scan.fingerprint or after.entries != scan.entries:
         log(
             f"archive: {path} changed during upload; archive kept on Drive, local NOT deleted "
             "(re-run to archive the new state)"
@@ -1441,7 +1472,12 @@ def cmd_archives(_: argparse.Namespace) -> int:
 
 def last_used(path: Path) -> float:
     """Spotlight last-used date if known, else mtime."""
-    r = run(["mdls", "-raw", "-name", "kMDItemLastUsedDate", str(path)], check=False, timeout=30)
+    try:
+        r = run(
+            ["mdls", "-raw", "-name", "kMDItemLastUsedDate", str(path)], check=False, timeout=30
+        )
+    except subprocess.TimeoutExpired:
+        return path.lstat().st_mtime
     raw = r.stdout.strip()
     if r.returncode == 0 and raw and raw != "(null)":
         try:
@@ -1455,9 +1491,8 @@ def repo_last_activity(repo: Path) -> float:
     """Newest of HEAD and the reflog (commits, checkouts, pulls)."""
     stamps = [0.0]
     for rel in (".git/HEAD", ".git/logs/HEAD"):
-        p = repo / rel
-        if p.exists():
-            stamps.append(p.stat().st_mtime)
+        with contextlib.suppress(FileNotFoundError):
+            stamps.append((repo / rel).stat().st_mtime)
     return max(stamps)
 
 

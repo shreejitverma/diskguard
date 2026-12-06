@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import time
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,8 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             scan_roots=(home / "github",),
         ),
     )
+    monkeypatch.setattr(dg, "CONFIG_ERROR", None)
+    monkeypatch.setattr(dg, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(dg, "notify", lambda *a: None)
     monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
     return home
@@ -1046,3 +1049,182 @@ def test_restore_refuses_to_overwrite_broken_symlink(env: Path) -> None:
 
     assert dg.main(["restore", str(src)]) == 2
     assert src.is_symlink() and not src.exists()
+
+
+@needs_tools
+@pytest.mark.integration
+def test_archive_detects_change_hidden_behind_future_mtime(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = env / "data" / "dl"
+    src.mkdir(parents=True)
+    (src / "a.txt").write_text("v1\n")
+    (src / "from-zip.bin").write_text("skewed\n")
+    age(src)
+    future = time.time() + 30 * 86400
+    os.utime(src / "from-zip.bin", (future, future))
+    real = dg.stream_archive
+
+    def stream_then_write(path: Path, obj: str, entries: list[str]) -> dg.Pumped:
+        got = real(path, obj, entries)
+        (src / "a.txt").write_text("v2\n")
+        return got
+
+    monkeypatch.setattr(dg, "stream_archive", stream_then_write)
+    assert not dg.archive_one(src, keep=False, dry_run=False, include_regenerable=False)
+    assert (src / "a.txt").read_text() == "v2\n"
+
+
+def test_artifact_sweep_survives_vanished_and_unreadable_projects(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = {}
+    for name, artifact in (
+        ("gone", ".pytest_cache"),
+        ("locked", "node_modules"),
+        ("hung", "node_modules"),
+        ("ok", "node_modules"),
+    ):
+        proj = env / "github" / name
+        (proj / artifact).mkdir(parents=True)
+        (proj / "package.json").write_text("{}")
+        age(proj)
+        projects[name] = proj
+    real_find = dg.find_regenerable
+    real_activity = dg.project_last_activity
+    real_toplevel = dg.git_toplevel
+
+    def racing_find(roots: Iterable[Path]) -> Iterator[Path]:
+        for art in real_find(roots):
+            if art.parent == projects["gone"]:
+                shutil.rmtree(art.parent)
+            yield art
+
+    def activity(art: Path) -> float:
+        if art.parent == projects["locked"]:
+            raise PermissionError(13, "Operation not permitted", str(art.parent))
+        return real_activity(art)
+
+    def toplevel(path: Path) -> Path | None:
+        if path == projects["hung"]:
+            raise subprocess.TimeoutExpired(["git"], 30)
+        return real_toplevel(path)
+
+    monkeypatch.setattr(dg, "find_regenerable", racing_find)
+    monkeypatch.setattr(dg, "project_last_activity", activity)
+    monkeypatch.setattr(dg, "git_toplevel", toplevel)
+
+    res = dg.sweep_stale_artifacts(dry_run=False)
+
+    assert not (projects["ok"] / "node_modules").exists()
+    assert (projects["locked"] / "node_modules").exists()
+    assert (projects["hung"] / "node_modules").exists()
+    assert res.removed == 1
+    assert any("locked" in n and "cannot inspect" in n for n in res.notes)
+    assert any("hung" in n and "cannot inspect" in n for n in res.notes)
+
+
+def test_artifact_sweep_ignores_artifact_removed_concurrently(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = env / "github" / "p"
+    (proj / "node_modules").mkdir(parents=True)
+    (proj / "package.json").write_text("{}")
+    age(proj)
+
+    def already_gone(path: Path) -> None:
+        shutil.rmtree(path)
+        raise FileNotFoundError(2, "No such file or directory", str(path))
+
+    monkeypatch.setattr(dg, "remove_tree", already_gone)
+    res = dg.sweep_stale_artifacts(dry_run=False)
+    assert not (proj / "node_modules").exists()
+    assert not any(n.startswith("failed") for n in res.notes)
+
+
+def test_worktree_listing_survives_vanished_and_unreadable_worktrees(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github" / "r")
+    gone = add_worktree(repo, "gone")
+    locked = add_worktree(repo, "locked")
+    ok = add_worktree(repo, "ok")
+    for wt in (gone, locked, ok):
+        backdate_worktree(wt)
+    real = dg.worktree_last_activity
+
+    def racing(path: Path) -> float:
+        if path.name == "gone" and path.exists():
+            shutil.rmtree(path)
+        if path.name == "locked":
+            raise PermissionError(13, "Operation not permitted", str(path))
+        return real(path)
+
+    monkeypatch.setattr(dg, "worktree_last_activity", racing)
+
+    assert dg.main(["worktrees"]) == 0
+    out = capsys.readouterr().out
+    assert "2 agent worktrees" in out
+    assert "cannot inspect" in out
+
+    res = dg.sweep_agent_worktrees(dry_run=False)
+    assert not ok.exists()
+    assert locked.exists()
+    assert res.removed == 1
+    assert any("locked" in n and "cannot inspect" in n for n in res.notes)
+
+
+def test_cache_sweep_continues_when_probes_time_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dg, "have", lambda tool: tool in {"docker", "go", "uv"})
+
+    def hung(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, float(kwargs.get("timeout") or 0))
+
+    monkeypatch.setattr(dg, "run", hung)
+
+    res = dg.sweep_caches(dry_run=True)
+
+    assert res.notes == ["would run: uv cache prune"]
+
+
+def test_last_used_and_notify_tolerate_hung_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = tmp_path / "old.zip"
+    item.write_text("x")
+    os.utime(item, (OLD, OLD))
+
+    def hung(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, float(kwargs.get("timeout") or 0))
+
+    monkeypatch.setattr(dg, "run", hung)
+    assert dg.last_used(item) == pytest.approx(OLD)
+    dg.notify("diskguard", "low space")
+
+
+def test_worktree_with_regenerable_python_output_is_removed(env: Path) -> None:
+    repo = make_repo(env / "github" / "r")
+    (repo / ".gitignore").write_text("htmlcov\n*.egg-info/\n.coverage\ncoverage.xml\n")
+    git("add", ".", cwd=repo)
+    git("commit", "-qm", "ignore", cwd=repo)
+
+    outputs = add_worktree(repo, "outputs")
+    (outputs / "htmlcov").mkdir()
+    (outputs / "htmlcov" / "index.html").write_text("<html/>")
+    (outputs / "src" / "pkg.egg-info").mkdir(parents=True)
+    (outputs / "src" / "pkg.egg-info" / "PKG-INFO").write_text("Name: pkg\n")
+    (outputs / ".coverage").write_bytes(b"db")
+    (outputs / "coverage.xml").write_text("<coverage/>")
+
+    file_named_dir = add_worktree(repo, "file-htmlcov")
+    (file_named_dir / "htmlcov").write_text("notes, not a report\n")
+
+    for wt in (outputs, file_named_dir):
+        backdate_worktree(wt)
+
+    res = dg.sweep_agent_worktrees(dry_run=False)
+
+    assert not outputs.exists()
+    assert (file_named_dir / "htmlcov").read_text() == "notes, not a report\n"
+    assert res.removed == 1
+    assert any("ignored data: htmlcov" in n for n in res.notes)

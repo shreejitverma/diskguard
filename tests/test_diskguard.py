@@ -681,11 +681,12 @@ def test_launchd_jobs_use_entry_point_and_low_space_watch(
 
 
 def test_launchd_jobs_do_not_request_throttled_io(env: Path) -> None:
-    """launchd.plist(5): ProcessType=Background and LowPriorityIO=true both
-    subject a job to I/O throttling, which let Chrome clones accumulate faster
-    than the sweep could unlink them."""
+    """launchd.plist(5): only ProcessType=Interactive has no resource limits;
+    Background, LowPriorityIO=true and Standard (same as unset) all throttle a
+    job's I/O, which let Chrome clones accumulate faster than the sweep could
+    unlink them."""
     for label, job in dg.launchd_jobs().items():
-        assert job.get("ProcessType") != "Background", label
+        assert job.get("ProcessType") == "Interactive", label
         assert not job.get("LowPriorityIO", False), label
         assert job["Nice"] == 10, label
 

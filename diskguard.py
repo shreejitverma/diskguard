@@ -1814,10 +1814,16 @@ def launchd_jobs() -> dict[str, dict[str, object]]:
     # time, so a Homebrew upgrade moving sys.executable cannot break the jobs.
     entry = shutil.which("diskguard")
     program = [entry] if entry else ["/usr/bin/env", "python3", str(Path(__file__).resolve())]
+    # ProcessType=Interactive and no LowPriorityIO: per launchd.plist(5) only
+    # Interactive jobs get no resource limits; Background, LowPriorityIO and
+    # Standard (the same as unset) all throttle this job's disk I/O. Measured on
+    # an agent-heavy Mac, deleting 26,960 files (20 Chrome-clone-sized trees)
+    # from a launchd job: Background+LowPriorityIO did not finish in 4 minutes,
+    # Standard took 63 s, Interactive took 2.3 s, so anything throttled lets the
+    # sweep fall behind the leak. Nice 10 keeps CPU polite.
     base = {
         "EnvironmentVariables": {"PATH": LAUNCHD_PATH, "HOME": str(HOME)},
-        "ProcessType": "Background",
-        "LowPriorityIO": True,
+        "ProcessType": "Interactive",
         "Nice": 10,
     }
     return {

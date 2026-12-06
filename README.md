@@ -122,6 +122,11 @@ Any rclone remote that reports an MD5 for streamed uploads works; diskguard refu
 | `com.diskguard.watch` | hourly | full sweep, only if free space is below `low_space_gib` |
 | `com.diskguard.daily` | 03:30 (runs on wake if missed) | full sweep, then a notification if still below `low_space_gib` |
 
+The jobs run with `ProcessType` `Interactive` (unthrottled I/O) and `Nice` 10 to keep CPU use polite.
+Per launchd.plist(5), `Background`, `LowPriorityIO` and `Standard` (the same as leaving `ProcessType` unset) all throttle a job's disk I/O, and only `Interactive` has no resource limits.
+Measured on an agent-heavy Mac, deleting 26,960 files (20 Chrome-clone-sized trees) from a launchd job: `Background` with `LowPriorityIO` did not finish within 4 minutes, `Standard` took 63 s, and `Interactive` took 2.3 s.
+Any throttled setting lets the Chrome clone leak outrun the 5-minute sweep.
+
 Logs are in `~/Library/Logs/diskguard/` (`diskguard.log` is the combined history).
 
 ## Configuration

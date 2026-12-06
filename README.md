@@ -122,6 +122,9 @@ Any rclone remote that reports an MD5 for streamed uploads works; diskguard refu
 | `com.diskguard.watch` | hourly | full sweep, only if free space is below `low_space_gib` |
 | `com.diskguard.daily` | 03:30 (runs on wake if missed) | full sweep, then a notification if still below `low_space_gib` |
 
+The jobs run at normal I/O priority with `Nice` 10.
+macOS throttles the disk I/O of `Background` and `LowPriorityIO` jobs whenever anything else is busy, which made deleting one Chrome clone take about 30 s instead of 1 s and let the leak outrun the sweep.
+
 Logs are in `~/Library/Logs/diskguard/` (`diskguard.log` is the combined history).
 
 ## Configuration

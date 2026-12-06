@@ -680,6 +680,16 @@ def test_launchd_jobs_use_entry_point_and_low_space_watch(
     assert jobs["com.diskguard.chrome"]["StartInterval"] == 300
 
 
+def test_launchd_jobs_do_not_request_throttled_io(env: Path) -> None:
+    """launchd.plist(5): ProcessType=Background and LowPriorityIO=true both
+    subject a job to I/O throttling, which let Chrome clones accumulate faster
+    than the sweep could unlink them."""
+    for label, job in dg.launchd_jobs().items():
+        assert job.get("ProcessType") != "Background", label
+        assert not job.get("LowPriorityIO", False), label
+        assert job["Nice"] == 10, label
+
+
 # ------------------------------------------------------------ additional regressions
 
 

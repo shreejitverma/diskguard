@@ -1814,10 +1814,14 @@ def launchd_jobs() -> dict[str, dict[str, object]]:
     # time, so a Homebrew upgrade moving sys.executable cannot break the jobs.
     entry = shutil.which("diskguard")
     program = [entry] if entry else ["/usr/bin/env", "python3", str(Path(__file__).resolve())]
+    # Not ProcessType=Background or LowPriorityIO: both make the kernel throttle
+    # this job's disk I/O whenever anything else is busy (see launchd.plist(5)).
+    # Measured on an agent-heavy Mac, deleting one 1,348-file Chrome clone took
+    # about 30 s throttled versus 1.1 s at normal priority, so the sweep fell
+    # behind the leak. Unlinking is cheap metadata I/O; nice keeps CPU polite.
     base = {
         "EnvironmentVariables": {"PATH": LAUNCHD_PATH, "HOME": str(HOME)},
-        "ProcessType": "Background",
-        "LowPriorityIO": True,
+        "ProcessType": "Standard",
         "Nice": 10,
     }
     return {

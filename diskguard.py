@@ -792,6 +792,31 @@ def stream_archive(path: Path, obj: str, entries: list[str]) -> Pumped:
         return pump([tar_cmd, zstd_cmd], [rcat_cmd])
 
 
+UPLOAD_ATTEMPTS = 4
+
+
+def upload_with_retry(path: Path, obj: str, entries: list[str]) -> Pumped:
+    """Retry the whole stream when only the upload stage failed (rate limits,
+    dropped connections). A tar or zstd failure is a local problem and is raised
+    at once. Any partial remote object is removed before the next attempt."""
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        try:
+            return stream_archive(path, obj, entries)
+        except RuntimeError as exc:
+            msg = str(exc)
+            local_failure = msg.startswith(("tar exit", "zstd exit")) or "; tar exit" in msg
+            if local_failure or attempt == UPLOAD_ATTEMPTS:
+                raise
+            run(["rclone", "deletefile", obj], check=False, timeout=300)
+            wait = 30 * 2 ** (attempt - 1)
+            log(
+                f"archive: upload attempt {attempt} failed ({msg.splitlines()[0][:120]}); "
+                f"retrying in {wait}s"
+            )
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
 def tar_added(stderr: str) -> int:
     """Entries bsdtar reports as added in -v mode ("a <path>" lines)."""
     return sum(1 for line in stderr.splitlines() if line.startswith("a "))
@@ -837,7 +862,7 @@ def archive_one(path: Path, *, keep: bool, dry_run: bool, include_regenerable: b
         return True
     log(f"archive: {path} ({summary}) -> {obj}")
     t0 = time.time()
-    pumped = stream_archive(path, obj, scan.entries)
+    pumped = upload_with_retry(path, obj, scan.entries)
     added = tar_added(pumped.stderr["tar"])
     server_md5, server_size = remote_md5(obj)
     if (server_md5, server_size) != (pumped.md5, pumped.size) or added != len(scan.entries):
@@ -990,16 +1015,28 @@ def last_used(path: Path) -> float:
 
 
 def repo_last_activity(repo: Path) -> float:
-    stamps = [repo.stat().st_mtime]
-    for rel in (".git/index", ".git/HEAD", ".git/logs/HEAD", ".git/FETCH_HEAD"):
+    """Newest of HEAD and the reflog (commits, checkouts, pulls)."""
+    stamps = [0.0]
+    for rel in (".git/HEAD", ".git/logs/HEAD"):
         p = repo / rel
         if p.exists():
             stamps.append(p.stat().st_mtime)
-    with os.scandir(repo) as it:
-        for e in it:
-            with contextlib.suppress(OSError):
-                stamps.append(e.stat(follow_symlinks=False).st_mtime)
     return max(stamps)
+
+
+def has_file_newer_than(root: Path, cutoff: float) -> bool:
+    """True if any real file under root (not .git, regenerable dirs or Finder
+    metadata) was modified after cutoff. Directory mtimes are ignored because
+    bulk tooling touches them without any real work happening."""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+        dirnames[:] = [d for d in dirnames if d not in NEVER_DESCEND and d not in REGENERABLE]
+        for f in filenames:
+            if f == ".DS_Store":
+                continue
+            with contextlib.suppress(OSError):
+                if os.lstat(os.path.join(dirpath, f)).st_mtime > cutoff:
+                    return True
+    return False
 
 
 def has_worktrees(repo: Path) -> bool:
@@ -1014,7 +1051,7 @@ def cold_candidates(repo_days: float, download_days: float) -> list[tuple[Path, 
             if not (repo / ".git").exists() or has_worktrees(repo):
                 continue
             idle = age_days(repo_last_activity(repo), now)
-            if idle >= repo_days:
+            if idle >= repo_days and not has_file_newer_than(repo, now - repo_days * 86400):
                 out.append((repo, idle, "repo"))
     downloads = HOME / "Downloads"
     if downloads.is_dir():

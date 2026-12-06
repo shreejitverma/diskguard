@@ -6,7 +6,9 @@ It has no server, no telemetry, no analytics, and no account with its authors.
 ## What diskguard reads
 
 It reads file metadata (names, sizes, timestamps, permissions) and git state in the locations it sweeps, reports on, or archives.
-It reads file contents only when you run `diskguard archive`, to stream them into the archive you asked for.
+It reads the contents of the files you archive only when you run `diskguard archive`, to stream them into the archive you asked for.
+Other commands read only small local files needed to decide what is safe to clean: its own config file, git metadata and `.git` worktree pointer files (directly and through `git`), and `~/.claude/settings.json` for a cleanup hint in `diskguard report`.
+`diskguard restore` downloads an archive you choose and writes its contents back to the original location (or the folder you pass with `--to`).
 
 ## Where your data goes
 
@@ -16,7 +18,8 @@ Nothing is sent anywhere else.
 ## Google user data
 
 When you connect Google Drive, the OAuth sign-in is performed by rclone, and the resulting token is stored only on your Mac in `~/.config/rclone/rclone.conf`.
-diskguard uses that access solely to upload, list, verify (MD5), download, and delete the archive files it created in your Drive, on your command or schedule.
+diskguard uses that access solely to check that the remote is reachable (which reads your Drive storage quota), to upload, list with MD5 checksums, download, and delete the archive files it created in your Drive, and to upload a copy of its archive manifest there.
+It touches Drive only when you run `diskguard archive` or `diskguard restore`; the scheduled jobs installed by `diskguard install` only sweep local files and never contact Drive.
 The authors of diskguard never receive, store, or share your Google data or tokens, and the data is not used for advertising, profiling, or any purpose other than the archive and restore features you run.
 You can revoke access at any time at https://myaccount.google.com/permissions and by deleting the remote from `rclone.conf`.
 

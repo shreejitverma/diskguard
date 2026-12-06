@@ -1,0 +1,38 @@
+name: Require no-mistakes
+run-name: "PR #${{ github.event.pull_request.number }} body compliance - ${{ github.event.action }} - event ${{ github.run_number }} (run ${{ github.run_id }})"
+
+# No paths filter, deliberately: the verdict is a function of the pull request
+# body, not of the files it touches, so a path filter would silently drop the
+# gate on exactly the pull requests whose bodies still need judging.
+on:
+  pull_request:
+    # synchronize judges a pipeline-pushed head; no-mistakes writes the body
+    # attestation before it pushes (no-mistakes #994).
+    types: [opened, edited, synchronize, reopened]
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# Concurrency groups keep at most one pending run, so body-bearing events get an
+# immutable per-event group and head changes coalesce.
+concurrency:
+  group: no-mistakes-required-${{ github.event.pull_request.number }}-${{ (github.event.action == 'opened' || github.event.action == 'edited') && github.run_id || 'head-change' }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: PR must be raised via no-mistakes
+    runs-on: ubuntu-latest
+    # Automation accounts are exempt at job level: a GITHUB_TOKEN PR's run sits
+    # in action_required and never starts, so an in-job exemption cannot help.
+    if: >-
+      github.event.pull_request.user.login != 'github-actions[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    steps:
+      # Pinned to an immutable commit, never @main: main is editable by the very
+      # pull request this gate is judging. Bumping the pin is a separate PR.
+      - name: Verify no-mistakes signature and pipeline attestation in PR body
+        uses: kunchenguid/no-mistakes/.github/actions/require-no-mistakes@f6441c96c352a18b9cadcaef6b6c7017e9ac3970 # v1.80.1

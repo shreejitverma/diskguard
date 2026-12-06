@@ -153,6 +153,10 @@ The integration tests drive the real tar, zstd, and rclone pipeline against rclo
 CI runs the same ladder on `macos-latest`.
 Changes ship through the [no-mistakes](https://github.com/kunchenguid/no-mistakes) gate: `.no-mistakes.yaml` pins its commands, and `no-mistakes-required.yml` rejects PRs not raised through it.
 
+## Privacy
+
+diskguard runs locally and sends archives only to the remote you configure; see [PRIVACY.md](PRIVACY.md).
+
 ## License
 
 MIT

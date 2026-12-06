@@ -793,6 +793,7 @@ def stream_archive(path: Path, obj: str, entries: list[str]) -> Pumped:
 
 
 UPLOAD_ATTEMPTS = 4
+UPLOAD_BACKOFF_S = 30.0
 
 
 def upload_with_retry(path: Path, obj: str, entries: list[str]) -> Pumped:
@@ -808,7 +809,7 @@ def upload_with_retry(path: Path, obj: str, entries: list[str]) -> Pumped:
             if local_failure or attempt == UPLOAD_ATTEMPTS:
                 raise
             run(["rclone", "deletefile", obj], check=False, timeout=300)
-            wait = 30 * 2 ** (attempt - 1)
+            wait = UPLOAD_BACKOFF_S * 2 ** (attempt - 1)
             log(
                 f"archive: upload attempt {attempt} failed ({msg.splitlines()[0][:120]}); "
                 f"retrying in {wait}s"

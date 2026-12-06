@@ -38,6 +38,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ),
     )
     monkeypatch.setattr(dg, "notify", lambda *a: None)
+    monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
     return home
 
 
@@ -272,6 +273,31 @@ def test_archive_upload_failure_keeps_local(env: Path, monkeypatch: pytest.Monke
         dg.archive_one(src, keep=False, dry_run=False, include_regenerable=False)
     assert src.read_text() == "precious\n"
     assert dg.read_manifest() == []
+
+
+def test_upload_retries_only_rclone_failures(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    def flaky(path: Path, obj: str, entries: list[str]) -> dg.Pumped:
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError("rclone exit 1: rateLimitExceeded")
+        return dg.Pumped("m", 1, {"tar": ""})
+
+    monkeypatch.setattr(dg, "stream_archive", flaky)
+    assert dg.upload_with_retry(env, "x", []).md5 == "m"
+    assert len(calls) == 3
+
+    calls.clear()
+
+    def tar_broken(path: Path, obj: str, entries: list[str]) -> dg.Pumped:
+        calls.append(1)
+        raise RuntimeError("tar exit 1: Permission denied")
+
+    monkeypatch.setattr(dg, "stream_archive", tar_broken)
+    with pytest.raises(RuntimeError, match="tar exit"):
+        dg.upload_with_retry(env, "x", [])
+    assert len(calls) == 1
 
 
 def test_artifacts_kept_in_active_repo_but_swept_in_ignored_tree(env: Path) -> None:

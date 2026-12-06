@@ -76,3 +76,5 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pyt
 ```
 
 The integration tests exercise the real tar, zstd, and rclone pipeline against rclone's `:local` backend.
+CI runs the same ladder on `macos-latest` (`.github/workflows/ci.yml`), because the tool depends on bsdtar, `lsof`, and launchd.
+Changes ship only through the `no-mistakes` gate; `.no-mistakes.yaml` pins its prepare, lint, and test commands, and `no-mistakes-required.yml` rejects PRs not raised through it.

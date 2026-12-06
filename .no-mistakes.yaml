@@ -1,0 +1,23 @@
+# Trusted no-mistakes gate configuration.
+#
+# no-mistakes reads `commands` only from the default-branch copy of this file,
+# so a pushed branch cannot inject shell. `commands.test` is the same ladder CI
+# runs (.github/workflows/ci.yml), so the gate and CI cannot drift apart.
+commands:
+  prepare: uv sync --frozen
+  lint: uv run ruff check . && uv run ruff format --check . && uv run mypy
+  test: uv run pytest -q
+
+test:
+  instructions: |
+    Run `uv run pytest -q` as the baseline and treat its result as the primary
+    evidence. The integration tests drive the real tar, zstd and rclone
+    pipeline against rclone's `:local` backend inside pytest's tmp_path.
+
+    For any additional scenario, stay inside this worktree and tmp directories.
+    Never run `diskguard sweep` without `--dry-run`, never run `diskguard
+    archive` or `restore` against the real `gdrive` remote, never run
+    `diskguard install`, and never touch ~/github, ~/.treehouse, Chrome temp
+    directories or launchd: this tool deletes data and the host is a live
+    workstation. Do not make outbound network calls. Give every command an
+    explicit short timeout.

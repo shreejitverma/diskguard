@@ -446,3 +446,177 @@ def test_detached_worktree_with_unreferenced_commit_is_kept(env: Path) -> None:
 
     assert wt.exists()
     assert any("detached HEAD" in n for n in res.notes)
+
+
+# ------------------------------------------------------------ configuration
+
+
+def test_load_config_file_then_env_precedence(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        'remote = "b2"\nlow_space_gib = 50\nscan_roots = ["~/work"]\n'
+        'agent_worktree_markers = ["/.mytool/wt/"]\nsweeps = ["chrome", "caches"]\n'
+    )
+    cfg = dg.load_config(cfg_file, env={"DISKGUARD_LOW_SPACE_GIB": "120"})
+    assert cfg.remote == "b2"
+    assert cfg.low_space_gib == 120.0  # env beats file
+    assert cfg.scan_roots == (Path.home() / "work",)
+    assert cfg.agent_worktree_markers == ("/.mytool/wt/",)
+    assert cfg.sweeps == ("chrome", "caches")
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("remot = 'x'\n", "unknown key"),
+        ("low_space_gib = 'lots'\n", "expected a number"),
+        ("low_space_gib = -1\n", "must be >= 0"),
+        ("scan_roots = '~/github'\n", "list of strings"),
+        ("sweeps = ['chrome', 'everything']\n", "unknown everything"),
+        ("remote = \n", r"config\.toml: "),  # TOML syntax error names the file
+    ],
+    ids=["unknown-key", "bad-number", "negative", "not-a-list", "bad-sweep", "syntax"],
+)
+def test_load_config_rejects_bad_input(tmp_path: Path, body: str, message: str) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(body)
+    with pytest.raises(dg.ConfigError, match=message):
+        dg.load_config(cfg_file, env={})
+
+
+def test_missing_config_file_gives_defaults(tmp_path: Path) -> None:
+    cfg = dg.load_config(tmp_path / "absent.toml", env={})
+    assert cfg.remote == "gdrive" and cfg.sweeps == dg.SWEEP_NAMES
+
+
+def test_cli_refuses_to_run_with_invalid_config(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(dg, "CONFIG_ERROR", "config.toml: unknown key(s) remot")
+    assert dg.main(["sweep", "--dry-run"]) == 2
+    assert "invalid config" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------ AI workspace
+
+
+def test_iter_repos_finds_org_level_repos_without_entering_repos(env: Path) -> None:
+    root = env / "github"
+    make_repo(root / "solo")
+    make_repo(root / "org" / "inner")
+    make_repo(root / "solo" / "vendored")  # inside a repo: not a separate hit
+    found = [p.relative_to(root).as_posix() for p in dg.iter_repos([root])]
+    assert found == ["solo", "org/inner"]
+
+
+def test_worktree_sweep_covers_other_agents_but_not_plain_worktrees(env: Path) -> None:
+    repo = make_repo(env / "github" / "r")
+    codex = repo / ".codex" / "worktrees" / "task"
+    git("worktree", "add", "-q", "-b", "codex-task", str(codex), cwd=repo)
+    plain = env / "github" / "r-side"
+    git("worktree", "add", "-q", "-b", "side", str(plain), cwd=repo)
+    for wt in (codex, plain):
+        backdate_worktree(wt)
+
+    dg.sweep_agent_worktrees(dry_run=False)
+
+    assert not codex.exists()
+    assert plain.exists()  # not created by an agent, never touched
+    assert git("rev-parse", "--verify", "codex-task", cwd=repo)
+
+
+def test_worktrees_command_reports_verdicts(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = make_repo(env / "github" / "r")
+    idle = add_worktree(repo, "idle")
+    add_worktree(repo, "fresh")
+    backdate_worktree(idle)
+
+    assert dg.main(["worktrees"]) == 0
+
+    out = capsys.readouterr().out
+    assert out.startswith("2 agent worktrees (1 recent, 1 removable)")
+    rows = {line.split("\t")[1]: line.split("\t")[3] for line in out.splitlines()[2:-1]}
+    assert rows == {"idle": "removable", "fresh": "recent"}
+
+
+# ------------------------------------------------------------ sweeps and report
+
+
+def test_sweep_if_below_does_nothing_when_space_is_plentiful(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dg, "free_bytes", lambda *a: 500 * dg.GiB)
+
+    def boom(dry_run: bool) -> dg.Result:
+        raise AssertionError("no sweep may run above the threshold")
+
+    monkeypatch.setattr(dg, "SWEEPS", dict.fromkeys(dg.SWEEP_NAMES, boom))
+    assert dg.main(["sweep", "--if-below", "80"]) == 0
+
+
+def test_xcode_sweep_removes_only_idle_derived_data(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dd = env / "DerivedData"
+    for name in ("Old-abc", "New-def", "ModuleCache.noindex"):
+        (dd / name).mkdir(parents=True)
+    os.utime(dd / "Old-abc", (OLD, OLD))
+    os.utime(dd / "ModuleCache.noindex", (OLD, OLD))
+    monkeypatch.setattr(dg, "XCODE_DERIVED_DATA", dd)
+    monkeypatch.setattr(dg, "have", lambda tool: False)
+
+    res = dg.sweep_xcode(dry_run=False)
+
+    assert sorted(p.name for p in dd.iterdir()) == ["ModuleCache.noindex", "New-def"]
+    assert (res.removed, res.skipped) == (1, 1)
+
+
+def test_cache_over_cap_uses_real_size(tmp_path: Path) -> None:
+    d = tmp_path / "cache"
+    d.mkdir()
+    (d / "blob").write_bytes(os.urandom(3 * 1024 * 1024))
+    assert dg.cache_over_cap(d, cap_gib=1 / 1024)  # 3 MiB > 1 MiB
+    assert not dg.cache_over_cap(d, cap_gib=1)
+    assert not dg.cache_over_cap(None, cap_gib=0)
+
+
+def test_report_sorts_by_size_and_skips_missing(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    big, small = env / "big", env / "small"
+    big.mkdir()
+    small.mkdir()
+    (big / "f").write_bytes(os.urandom(4 * 1024 * 1024))
+    (small / "f").write_bytes(os.urandom(2 * 1024 * 1024))
+    monkeypatch.setattr(
+        dg,
+        "known_spots",
+        lambda: [
+            dg.Spot("dev-cache", "small cache", small, "hint s"),
+            dg.Spot("ai", "big models", big, "hint b"),
+            dg.Spot("ai", "absent", env / "nope", "hint n"),
+        ],
+    )
+    monkeypatch.setattr(dg, "chrome_clone_roots", lambda: [])
+
+    assert dg.main(["report", "--min-mib", "1"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    table = [line.split("\t") for line in lines[2:-1]]
+    assert [row[2] for row in table] == ["big models", "small cache"]
+    assert lines[0].startswith("disk:") and "2 known locations" in lines[0]
+
+
+def test_launchd_jobs_use_entry_point_and_low_space_watch(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dg.shutil, "which", lambda name: "/opt/bin/diskguard")
+    jobs = dg.launchd_jobs()
+    assert set(jobs) == {"com.diskguard.chrome", "com.diskguard.daily", "com.diskguard.watch"}
+    assert jobs["com.diskguard.watch"]["ProgramArguments"] == [
+        "/opt/bin/diskguard",
+        "sweep",
+        "--if-below",
+        "80",
+    ]
+    assert jobs["com.diskguard.chrome"]["StartInterval"] == 300

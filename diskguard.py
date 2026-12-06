@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""diskguard - keep an AI-heavy dev Mac's disk healthy.
+"""diskguard - free and keep free the disk of an AI-heavy development Mac.
 
-Three jobs:
-  sweep    Reclaim space that is provably regenerable or redundant (leaked Chrome
-           code-sign clones, idle clean agent worktrees, stale build artifacts,
-           tool caches). Never touches anything that is not reproducible.
-  archive  Move cold data to Google Drive as a streamed tar.zst, verified by
-           matching Drive's server-side MD5 against the bytes produced locally,
-           and delete locally only after that match. Every archive is recorded
-           in a manifest that is mirrored to Drive.
-  restore  Stream an archive back from Drive to its original path.
+  report     Where the space is: AI workspace, dev caches, VMs, user data.
+  worktrees  Every AI-agent git worktree and whether it is safe to remove.
+  sweep      Reclaim space that is provably regenerable or redundant: leaked
+             Chrome code-sign clones, idle clean agent worktrees, stale build
+             artifacts, Xcode DerivedData, and capped tool caches.
+  archive    Move cold data to Google Drive (or any MD5-capable rclone remote) as
+             a streamed tar.zst; the local copy is deleted only after Drive's
+             server-side MD5 matches the bytes sent and nothing changed.
+  restore    Stream an archive back, MD5-verified.
+  install    Schedule sweeps with launchd.
 
-Running with no arguments prints disk status and what is reclaimable.
+Running with no arguments prints disk status.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import dataclasses
 import datetime as dt
@@ -31,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import IO
@@ -40,21 +43,46 @@ GiB = 1024**3
 
 # ---------------------------------------------------------------- configuration
 
+CONFIG_PATH = Path(os.environ.get("DISKGUARD_CONFIG", HOME / ".config/diskguard/config.toml"))
+
+# Path fragments that identify a git worktree created by an AI coding agent.
+# A linked worktree whose path contains one of these is eligible for the
+# worktree sweep; anything else (treehouse pools, hand-made worktrees) is not.
+DEFAULT_AGENT_WORKTREE_MARKERS = (
+    "/.claude/worktrees/",
+    "/.codex/worktrees/",
+    "/.cursor/worktrees/",
+    "/.gemini/worktrees/",
+    "/.worktrees/",
+    "/conductor/workspaces/",
+)
+DEFAULT_SCAN_ROOT_CANDIDATES = ("github", "code", "src", "projects", "dev", "Developer", "repos")
+
+
+def default_scan_roots() -> tuple[Path, ...]:
+    found = tuple(HOME / d for d in DEFAULT_SCAN_ROOT_CANDIDATES if (HOME / d).is_dir())
+    return found or (HOME / "github",)
+
 
 @dataclasses.dataclass(frozen=True)
 class Config:
-    remote: str = os.environ.get("DISKGUARD_REMOTE", "gdrive")
-    remote_root: str = os.environ.get("DISKGUARD_REMOTE_ROOT", "MacArchive")
-    state_dir: Path = Path(os.environ.get("DISKGUARD_STATE", HOME / ".local/share/diskguard"))
+    remote: str = "gdrive"
+    remote_root: str = "MacArchive"
+    state_dir: Path = HOME / ".local/share/diskguard"
     log_dir: Path = HOME / "Library/Logs/diskguard"
-    low_space_gib: float = float(os.environ.get("DISKGUARD_LOW_SPACE_GIB", "80"))
+    low_space_gib: float = 80.0
     worktree_idle_days: float = 3.0
     artifact_idle_days: float = 21.0
-    chrome_clone_min_age_min: float = 30.0
+    derived_data_idle_days: float = 21.0
+    chrome_clone_min_age_min: float = 10.0
     npm_cache_cap_gib: float = 8.0
+    pip_cache_cap_gib: float = 5.0
+    go_cache_cap_gib: float = 5.0
     docker_build_cache_until: str = "168h"
     docker_image_until: str = "336h"
-    scan_roots: tuple[Path, ...] = (HOME / "github",)
+    scan_roots: tuple[Path, ...] = dataclasses.field(default_factory=default_scan_roots)
+    agent_worktree_markers: tuple[str, ...] = DEFAULT_AGENT_WORKTREE_MARKERS
+    sweeps: tuple[str, ...] = ("chrome", "worktrees", "treehouse", "artifacts", "xcode", "caches")
 
     @property
     def manifest(self) -> Path:
@@ -69,7 +97,88 @@ class Config:
         return f"{self.remote}:{self.remote_root}/{self.host}"
 
 
-CFG = Config()
+class ConfigError(Exception):
+    pass
+
+
+ENV_OVERRIDES = {
+    "DISKGUARD_REMOTE": "remote",
+    "DISKGUARD_REMOTE_ROOT": "remote_root",
+    "DISKGUARD_STATE": "state_dir",
+    "DISKGUARD_LOW_SPACE_GIB": "low_space_gib",
+}
+
+
+def _coerce(name: str, value: object, default: object) -> object:
+    """Convert a TOML/env value to the type of the field's default, or raise."""
+    if isinstance(default, Path):
+        if not isinstance(value, str):
+            raise ConfigError(f"{name}: expected a path string, got {value!r}")
+        return Path(value).expanduser()
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise ConfigError(f"{name}: expected true/false, got {value!r}")
+        return value
+    if isinstance(default, float):
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise ConfigError(f"{name}: expected a number, got {value!r}") from None
+        if number < 0:
+            raise ConfigError(f"{name}: must be >= 0, got {number}")
+        return number
+    if isinstance(default, str):
+        if not isinstance(value, str) or not value:
+            raise ConfigError(f"{name}: expected a non-empty string, got {value!r}")
+        return value
+    if isinstance(default, tuple):
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ConfigError(f"{name}: expected a list of strings, got {value!r}")
+        if name == "scan_roots":
+            return tuple(Path(v).expanduser() for v in value)
+        return tuple(value)
+    raise ConfigError(f"{name}: unsupported field type")  # pragma: no cover
+
+
+def load_config(path: Path = CONFIG_PATH, env: dict[str, str] | None = None) -> Config:
+    """Defaults, then the TOML file, then DISKGUARD_* environment variables.
+    Unknown keys and wrong types are errors, never silently ignored."""
+    env = dict(os.environ) if env is None else env
+    base = Config()
+    fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(Config)}
+    values: dict[str, object] = {}
+    if path.exists():
+        try:
+            data = tomllib.loads(path.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigError(f"{path}: {exc}") from None
+        unknown = sorted(set(data) - set(fields))
+        if unknown:
+            raise ConfigError(
+                f"{path}: unknown key(s) {', '.join(unknown)}; valid keys: {', '.join(fields)}"
+            )
+        for key, value in data.items():
+            values[key] = _coerce(key, value, fields[key])
+    for var, key in ENV_OVERRIDES.items():
+        if env.get(var):
+            values[key] = _coerce(key, env[var], fields[key])
+    sweeps = values.get("sweeps", base.sweeps)
+    assert isinstance(sweeps, tuple)
+    bad = [s for s in sweeps if s not in SWEEP_NAMES]
+    if bad:
+        raise ConfigError(f"sweeps: unknown {', '.join(bad)}; choose from {', '.join(SWEEP_NAMES)}")
+    return dataclasses.replace(base, **values)  # type: ignore[arg-type]
+
+
+SWEEP_NAMES = ("chrome", "worktrees", "treehouse", "artifacts", "xcode", "caches")
+
+
+def _initial_config() -> tuple[Config, str | None]:
+    try:
+        return load_config(), None
+    except ConfigError as exc:
+        return Config(), str(exc)
+
 
 # Directory names that are pure, reproducible build or tool output, mapped to the
 # sibling files that prove they can be regenerated. An empty tuple means the
@@ -90,6 +199,8 @@ REGENERABLE: dict[str, tuple[str, ...]] = {
     ".tox": ("tox.ini", "pyproject.toml"),
 }
 NEVER_DESCEND = {".git", ".hg", ".svn"}
+
+CFG, CONFIG_ERROR = _initial_config()
 
 # ---------------------------------------------------------------- utilities
 
@@ -158,13 +269,35 @@ def process_cwds() -> set[Path]:
     return cwds
 
 
-def open_paths_under(root: Path) -> set[Path]:
-    """Paths under root held open by any process. lsof exits 1 when none are open;
-    anything else is a failure and must not be read as 'nothing is open'."""
-    r = run(["lsof", "-Fn", "+D", str(root)], check=False, timeout=600)
-    if r.returncode not in (0, 1):
-        raise RuntimeError(f"lsof +D {root} exited {r.returncode}: {r.stderr.strip()[:200]}")
-    return {Path(line[1:]) for line in r.stdout.splitlines() if line.startswith("n/")}
+_OPEN_FILES: tuple[float, tuple[str, ...]] | None = None
+
+
+def open_files(max_age: float = 60.0) -> tuple[str, ...]:
+    """Every path any process holds open (one system-wide lsof pass, cached for
+    max_age seconds). `lsof +D <dir>` is avoided on purpose: it walks the whole
+    tree and took over 10 minutes on a few hundred Chrome clones. Raises rather
+    than returning nothing, because an empty result disables in-use checks."""
+    global _OPEN_FILES
+    now = time.monotonic()
+    if _OPEN_FILES is not None and now - _OPEN_FILES[0] <= max_age:
+        return _OPEN_FILES[1]
+    r = run(["lsof", "-Fn", "-w"], check=False, timeout=300)
+    paths = tuple(line[1:] for line in r.stdout.splitlines() if line.startswith("n/"))
+    if r.returncode not in (0, 1) or not paths:
+        raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
+    _OPEN_FILES = (now, paths)
+    return paths
+
+
+def open_paths_under(root: Path, max_age: float = 60.0) -> set[Path]:
+    """Paths under root held open by any process (lsof reports resolved paths,
+    so /var/... roots are matched through /private/var/... too)."""
+    prefixes = {str(root), str(root.resolve())}
+    return {
+        Path(p)
+        for p in open_files(max_age)
+        if any(p == pre or p.startswith(pre + "/") for pre in prefixes)
+    }
 
 
 def in_use(path: Path, cwds: set[Path]) -> bool:
@@ -212,7 +345,7 @@ def sweep_chrome_clones(dry_run: bool) -> Result:
     res = Result("chrome-clones")
     now = time.time()
     for root in chrome_clone_roots():
-        held = open_paths_under(root)
+        held = open_paths_under(root, max_age=0)  # always fresh before deleting
         for clone in root.glob("code_sign_clone.*"):
             busy = any(is_within(p, clone) for p in held)
             young = (now - clone.stat().st_mtime) < CFG.chrome_clone_min_age_min * 60
@@ -318,48 +451,129 @@ def worktree_blockers(path: Path) -> list[str]:
     return blockers
 
 
-def claude_worktree_repos() -> Iterator[Path]:
-    for root in CFG.scan_roots:
-        for wt_dir in root.glob("*/.claude/worktrees"):
-            yield wt_dir.parent.parent
+def iter_repos(roots: Iterable[Path], depth: int = 2) -> Iterator[Path]:
+    """Git repositories (with a .git directory) at most `depth` levels below each
+    root, e.g. ~/github/<repo> and ~/github/<org>/<repo>. Does not enter repos."""
+    for root in roots:
+        if not root.is_dir():
+            continue
+        frontier = [root]
+        for _ in range(depth):
+            nxt = []
+            for d in frontier:
+                with contextlib.suppress(OSError):
+                    for child in sorted(d.iterdir()):
+                        if not child.is_dir() or child.is_symlink():
+                            continue
+                        if (child / ".git").is_dir():
+                            yield child
+                        elif not child.name.startswith("."):
+                            nxt.append(child)
+            frontier = nxt
+
+
+def is_agent_worktree(path: Path) -> bool:
+    text = str(path) + "/"
+    return any(marker in text for marker in CFG.agent_worktree_markers)
+
+
+@dataclasses.dataclass(frozen=True)
+class WorktreeState:
+    repo: Path
+    tree: Worktree
+    verdict: str  # removable | in-use | locked | recent | unsafe
+    idle_days: float
+    detail: str = ""
+
+
+def classify_worktree(repo: Path, wt: Worktree, cwds: set[Path], now: float) -> WorktreeState:
+    idle = age_days(worktree_last_activity(wt.path), now)
+    if wt.locked:
+        return WorktreeState(repo, wt, "locked", idle)
+    if any(is_within(c, wt.path) for c in cwds):
+        return WorktreeState(repo, wt, "in-use", idle)
+    if idle < CFG.worktree_idle_days:
+        return WorktreeState(repo, wt, "recent", idle)
+    blockers = worktree_blockers(wt.path)
+    if blockers:
+        extra = f" (+{len(blockers) - 1} more)" if len(blockers) > 1 else ""
+        return WorktreeState(repo, wt, "unsafe", idle, blockers[0] + extra)
+    return WorktreeState(repo, wt, "removable", idle)
+
+
+def agent_worktrees(cwds: set[Path], now: float) -> Iterator[WorktreeState]:
+    for repo in iter_repos(CFG.scan_roots):
+        for wt in list_worktrees(repo):
+            if wt.path == repo or not is_agent_worktree(wt.path) or not wt.path.exists():
+                continue
+            yield classify_worktree(repo, wt, cwds, now)
 
 
 def sweep_agent_worktrees(dry_run: bool) -> Result:
-    """Remove Claude Code worktrees that are clean, unlocked, idle and unused.
-    `git worktree remove` keeps the branch, so every commit stays reachable."""
+    """Remove AI-agent worktrees that are unlocked, unused, idle and hold nothing
+    that is not in git or regenerable. `git worktree remove` keeps the branch,
+    so every commit stays reachable."""
     res = Result("agent-worktrees")
-    cwds = process_cwds()
-    now = time.time()
-    for repo in claude_worktree_repos():
-        for wt in list_worktrees(repo):
-            if "/.claude/worktrees/" not in str(wt.path) or not wt.path.exists():
-                continue
-            reason = None
-            if wt.locked:
-                reason = "locked"
-            elif any(is_within(c, wt.path) for c in cwds):
-                reason = "in use"
-            elif age_days(worktree_last_activity(wt.path), now) < CFG.worktree_idle_days:
-                reason = "recent"
-            elif blockers := worktree_blockers(wt.path):
-                reason = "unsafe"
-                extra = f" (+{len(blockers) - 1} more)" if len(blockers) > 1 else ""
-                res.notes.append(f"kept {wt.path}: {blockers[0]}{extra}")
-            if reason:
-                res.skipped += 1
-                continue
-            if not dry_run:
-                r = run(["git", "-C", str(repo), "worktree", "remove", str(wt.path)], check=False)
-                if r.returncode != 0:
-                    res.skipped += 1
-                    res.notes.append(f"git refused {wt.path}: {r.stderr.strip()}")
-                    continue
-            res.removed += 1
-            verb = "would remove" if dry_run else "removed"
-            res.notes.append(f"{verb} {wt.path} (branch {wt.branch} kept)")
+    touched: set[Path] = set()
+    for st in agent_worktrees(process_cwds(), time.time()):
+        if st.verdict != "removable":
+            res.skipped += 1
+            if st.verdict == "unsafe":
+                res.notes.append(f"kept {st.tree.path}: {st.detail}")
+            continue
         if not dry_run:
-            run(["git", "-C", str(repo), "worktree", "prune"], check=False)
+            r = run(
+                ["git", "-C", str(st.repo), "worktree", "remove", str(st.tree.path)], check=False
+            )
+            if r.returncode != 0:
+                res.skipped += 1
+                res.notes.append(f"git refused {st.tree.path}: {r.stderr.strip()}")
+                continue
+            touched.add(st.repo)
+        res.removed += 1
+        verb = "would remove" if dry_run else "removed"
+        res.notes.append(f"{verb} {st.tree.path} (branch {st.tree.branch} kept)")
+    for repo in touched:
+        run(["git", "-C", str(repo), "worktree", "prune"], check=False)
     return res
+
+
+def du_bytes(path: Path, timeout: float = 120) -> int | None:
+    """Apparent allocated size via du (fast, C). None if it timed out or failed."""
+    try:
+        r = run(["du", "-sk", str(path)], check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    head = r.stdout.split("\t", 1)[0].strip()
+    return int(head) * 1024 if head.isdigit() else None
+
+
+def cmd_worktrees(args: argparse.Namespace) -> int:
+    states = list(agent_worktrees(process_cwds(), time.time()))
+    if not states:
+        print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
+        return 0
+    counts: dict[str, int] = {}
+    for st in states:
+        counts[st.verdict] = counts.get(st.verdict, 0) + 1
+    summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
+    print(f"{len(states)} agent worktrees ({summary})")
+    cols = "repo\tworktree\tbranch\tverdict\tidle_days" + ("\tsize" if args.sizes else "")
+    print(cols + "\tdetail")
+    for st in sorted(states, key=lambda s: (s.verdict != "removable", -s.idle_days)):
+        size = ""
+        if args.sizes:
+            b = du_bytes(st.tree.path)
+            size = "\t" + (fmt(b) if b is not None else "?")
+        print(
+            f"{st.repo.name}\t{st.tree.path.name}\t{st.tree.branch or '(detached)'}\t"
+            f"{st.verdict}\t{st.idle_days:.1f}{size}\t{st.detail}"
+        )
+    print(
+        "next: `diskguard sweep --only worktrees --dry-run`; removable = clean, idle "
+        f">= {CFG.worktree_idle_days:g}d, unused; branches are always kept"
+    )
+    return 0
 
 
 def sweep_treehouse(dry_run: bool) -> Result:
@@ -475,6 +689,48 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
 # ---------------------------------------------------------------- sweep: caches
 
 
+XCODE_DERIVED_DATA = HOME / "Library/Developer/Xcode/DerivedData"
+
+
+def sweep_xcode(dry_run: bool) -> Result:
+    """Xcode DerivedData folders untouched for derived_data_idle_days (Xcode
+    rebuilds them), and simulators whose runtime is no longer installed."""
+    res = Result("xcode")
+    now = time.time()
+    if XCODE_DERIVED_DATA.is_dir():
+        for d in sorted(XCODE_DERIVED_DATA.iterdir()):
+            if not d.is_dir() or d.name == "ModuleCache.noindex":
+                continue
+            if age_days(d.stat().st_mtime, now) < CFG.derived_data_idle_days:
+                res.skipped += 1
+                continue
+            if not dry_run:
+                remove_tree(d)
+            res.removed += 1
+    if have("xcrun") and Path("/Applications/Xcode.app").exists():
+        if dry_run:
+            res.notes.append("would run: xcrun simctl delete unavailable")
+        else:
+            r = run(["xcrun", "simctl", "delete", "unavailable"], check=False, timeout=600)
+            res.notes.append(f"simctl delete unavailable: exit {r.returncode}")
+    return res
+
+
+def cache_over_cap(path: Path | None, cap_gib: float) -> bool:
+    if path is None or not path.exists():
+        return False
+    size = du_bytes(path, timeout=300)
+    return size is not None and size > cap_gib * GiB
+
+
+def tool_output_path(cmd: list[str]) -> Path | None:
+    if not have(cmd[0]):
+        return None
+    r = run(cmd, check=False, timeout=30)
+    out = r.stdout.strip()
+    return Path(out) if r.returncode == 0 and out else None
+
+
 def docker_up() -> bool:
     if not have("docker"):
         return False
@@ -518,10 +774,15 @@ def sweep_caches(dry_run: bool) -> Result:
     if have("uv"):
         steps.append(("uv cache prune", ["uv", "cache", "prune"]))
     npm_cache = HOME / ".npm/_cacache"
-    if have("npm") and npm_cache.exists() and dir_size(npm_cache) > CFG.npm_cache_cap_gib * GiB:
+    if have("npm") and cache_over_cap(npm_cache, CFG.npm_cache_cap_gib):
         steps.append(("npm cache", ["npm", "cache", "clean", "--force"]))
     if have("pnpm"):
         steps.append(("pnpm store", ["pnpm", "store", "prune"]))
+    if cache_over_cap(tool_output_path(["go", "env", "GOCACHE"]), CFG.go_cache_cap_gib):
+        steps.append(("go build cache", ["go", "clean", "-cache"]))
+    pip_dir = tool_output_path(["python3", "-m", "pip", "cache", "dir"])
+    if cache_over_cap(pip_dir, CFG.pip_cache_cap_gib):
+        steps.append(("pip cache", ["python3", "-m", "pip", "cache", "purge"]))
     if have("brew"):
         steps.append(("brew cleanup", ["brew", "cleanup", "--prune=30"]))
     for label, cmd in steps:
@@ -551,12 +812,17 @@ SWEEPS = {
     "worktrees": sweep_agent_worktrees,
     "treehouse": sweep_treehouse,
     "artifacts": sweep_stale_artifacts,
+    "xcode": sweep_xcode,
     "caches": sweep_caches,
 }
+assert tuple(SWEEPS) == SWEEP_NAMES
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
-    only = args.only.split(",") if args.only else list(SWEEPS)
+    if args.if_below is not None and free_bytes() >= args.if_below * GiB:
+        log(f"sweep: {fmt(free_bytes())} free >= {args.if_below:g} GiB threshold; nothing to do")
+        return 0
+    only = args.only.split(",") if args.only else list(CFG.sweeps)
     unknown = [o for o in only if o not in SWEEPS]
     if unknown:
         print(
@@ -1084,6 +1350,158 @@ def cmd_candidates(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- status
 
 
+@dataclasses.dataclass(frozen=True)
+class Spot:
+    category: str  # ai | dev-cache | vm | user | system
+    label: str
+    path: Path
+    hint: str
+
+
+def claude_cleanup_days() -> str:
+    try:
+        data = json.loads((HOME / ".claude/settings.json").read_text())
+    except (OSError, ValueError):
+        return "30 (default)"
+    value = data.get("cleanupPeriodDays")
+    return str(value) if value is not None else "30 (default)"
+
+
+def known_spots() -> list[Spot]:
+    """Well-known places where space accumulates on a developer Mac, each with
+    the safe way to reclaim it. Only existing paths are reported."""
+    lib = HOME / "Library"
+    cache = HOME / ".cache"
+    return [
+        # AI workspace
+        Spot(
+            "ai",
+            "Claude Code transcripts",
+            HOME / ".claude/projects",
+            f"Claude Code deletes transcripts older than cleanupPeriodDays={claude_cleanup_days()}",
+        ),
+        Spot(
+            "ai",
+            "Claude Code file history",
+            HOME / ".claude/file-history",
+            "checkpoints for /rewind; pruned with transcripts",
+        ),
+        Spot("ai", "Codex sessions", HOME / ".codex/sessions", "old sessions are safe to archive"),
+        Spot(
+            "ai",
+            "Gemini CLI temp and chats",
+            HOME / ".gemini/tmp",
+            "per-project chats/checkpoints; archive old project dirs",
+        ),
+        Spot("ai", "Ollama models", HOME / ".ollama/models", "`ollama list`, `ollama rm <model>`"),
+        Spot(
+            "ai", "Hugging Face cache", cache / "huggingface", "`hf cache scan` / `hf cache delete`"
+        ),
+        Spot("ai", "LM Studio models", HOME / ".lmstudio/models", "remove unused models in-app"),
+        Spot(
+            "ai",
+            "treehouse worktree pools",
+            HOME / ".treehouse",
+            "`diskguard sweep --only treehouse`",
+        ),
+        Spot(
+            "ai",
+            "no-mistakes run worktrees",
+            HOME / ".no-mistakes/worktrees",
+            "managed by the no-mistakes daemon",
+        ),
+        Spot("ai", "Puppeteer browsers", cache / "puppeteer", "old browser versions accumulate"),
+        Spot(
+            "ai",
+            "Playwright browsers",
+            lib / "Caches/ms-playwright",
+            "`npx playwright uninstall` drops unused versions",
+        ),
+        # Dev caches
+        Spot("dev-cache", "uv cache", cache / "uv", "`uv cache prune` (sweep caches)"),
+        Spot("dev-cache", "npm cache", HOME / ".npm", "`npm cache clean --force` above cap"),
+        Spot("dev-cache", "pnpm store", lib / "pnpm", "`pnpm store prune` (sweep caches)"),
+        Spot("dev-cache", "pip cache", lib / "Caches/pip", "`pip cache purge` above cap"),
+        Spot("dev-cache", "Go build cache", lib / "Caches/go-build", "`go clean -cache` above cap"),
+        Spot(
+            "dev-cache",
+            "Cargo registry",
+            HOME / ".cargo/registry",
+            "`cargo cache -a` (cargo-cache)",
+        ),
+        Spot("dev-cache", "Gradle caches", HOME / ".gradle/caches", "safe to delete when idle"),
+        Spot("dev-cache", "Homebrew cache", lib / "Caches/Homebrew", "`brew cleanup --prune=30`"),
+        Spot(
+            "dev-cache", "Xcode DerivedData", XCODE_DERIVED_DATA, "`diskguard sweep --only xcode`"
+        ),
+        Spot(
+            "dev-cache",
+            "iOS simulators",
+            lib / "Developer/CoreSimulator",
+            "`xcrun simctl delete unavailable`",
+        ),
+        # VMs and containers
+        Spot(
+            "vm",
+            "OrbStack",
+            lib / "Group Containers/HUAQ24HBR6.dev.orbstack",
+            "`docker system df`; sweep caches prunes old images and build cache",
+        ),
+        Spot(
+            "vm",
+            "Docker Desktop",
+            lib / "Containers/com.docker.docker",
+            "if unused, uninstall; else `docker system prune`",
+        ),
+        Spot("vm", "Colima", HOME / ".colima", "`colima delete` unused profiles"),
+        Spot("vm", "Lima", HOME / ".lima", "`limactl delete` unused instances"),
+        Spot("vm", "Tart VMs and images", HOME / ".tart", "`tart list`, `tart prune`"),
+        Spot("vm", "UTM", lib / "Containers/com.utmapp.UTM", "remove unused VMs in-app"),
+        Spot("vm", "Parallels", HOME / "Parallels", "remove unused VMs in-app"),
+        # User data (candidates for `diskguard archive`)
+        Spot("user", "Downloads", HOME / "Downloads", "`diskguard candidates` lists cold items"),
+        Spot("user", "Movies", HOME / "Movies", "archive to Drive"),
+        Spot(
+            "user",
+            "WhatsApp media",
+            lib / "Group Containers/group.net.whatsapp.WhatsApp.shared",
+            "WhatsApp > Settings > Storage",
+        ),
+        Spot("user", "Trash", HOME / ".Trash", "empty Trash"),
+    ]
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    spots = [s for s in known_spots() if s.path.exists()]
+    if args.category:
+        spots = [s for s in spots if s.category == args.category]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        sizes = list(pool.map(lambda sp: du_bytes(sp.path, timeout=args.timeout), spots))
+    rows = sorted(zip(spots, sizes, strict=True), key=lambda r: -(r[1] or 0))
+    rows = [r for r in rows if (r[1] or 0) >= args.min_mib * 1024**2 or r[1] is None]
+    total = sum(b for _, b in rows if b)
+    print(
+        f"disk: {fmt(free_bytes())} free; {len(rows)} known locations hold {fmt(total)} "
+        "(apparent size: APFS clones and sparse images can count more than once)"
+    )
+    if not rows:
+        print("0 locations above the size floor")
+        return 0
+    print("category\tsize\tlocation\tpath\thint")
+    for sp, b in rows:
+        size = fmt(b) if b is not None else f">{args.timeout:g}s to size"
+        path = str(sp.path).replace(str(HOME), "~")
+        print(f"{sp.category}\t{size}\t{sp.label}\t{path}\t{sp.hint}")
+    clones = sum(len(list(r.glob("code_sign_clone.*"))) for r in chrome_clone_roots())
+    if clones:
+        print(
+            f"ai\t{clones} dirs\tleaked Chrome code-sign clones\t$TMPDIR/../X\t"
+            "`diskguard sweep --only chrome`"
+        )
+    print("next: `diskguard worktrees`, `diskguard sweep --dry-run`, `diskguard candidates`")
+    return 0
+
+
 def cmd_status(_: argparse.Namespace) -> int:
     free = free_bytes()
     st = os.statvfs("/System/Volumes/Data")
@@ -1101,9 +1519,52 @@ def cmd_status(_: argparse.Namespace) -> int:
         and run(["rclone", "listremotes"], check=False).stdout.find(f"{CFG.remote}:") >= 0
     )
     print(f"remote '{CFG.remote}': {'configured' if remote_ok else 'NOT configured'}")
+    cfg_state = "loaded" if CONFIG_PATH.exists() else "defaults (no file)"
+    print(
+        f"config: {CONFIG_PATH} ({cfg_state}); scan roots: "
+        f"{', '.join(str(r).replace(str(HOME), '~') for r in CFG.scan_roots)}"
+    )
     agents = [p for p in (HOME / "Library/LaunchAgents").glob("com.diskguard.*.plist")]
     print(f"launchd jobs: {len(agents)} installed")
-    print("next: `diskguard sweep --dry-run`, `diskguard candidates`, `diskguard archives`")
+    print("next: `diskguard report`, `diskguard worktrees`, `diskguard sweep --dry-run`")
+    return 0
+
+
+CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults shown.
+# remote = "gdrive"                 # rclone remote for archives
+# remote_root = "MacArchive"        # folder on the remote; archives go to <root>/<host>/
+# low_space_gib = 80                # notify, and let `sweep --if-below` act, under this
+# worktree_idle_days = 3            # agent worktree must be idle this long to be removed
+# artifact_idle_days = 21           # .venv/node_modules/target idle this long are removed
+# derived_data_idle_days = 21
+# chrome_clone_min_age_min = 10
+# npm_cache_cap_gib = 8
+# pip_cache_cap_gib = 5
+# go_cache_cap_gib = 5
+# docker_build_cache_until = "168h"
+# docker_image_until = "336h"
+# scan_roots = ["~/github"]         # where your repos live (searched two levels deep)
+# agent_worktree_markers = ["/.claude/worktrees/", "/.codex/worktrees/", "/.worktrees/"]
+# sweeps = ["chrome", "worktrees", "treehouse", "artifacts", "xcode", "caches"]
+"""
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    if args.init:
+        if CONFIG_PATH.exists():
+            print(f"error: {CONFIG_PATH} already exists", file=sys.stderr)
+            return 2
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(CONFIG_TEMPLATE)
+        print(f"wrote {CONFIG_PATH}")
+        return 0
+    print(f"config: {CONFIG_PATH} ({'loaded' if CONFIG_PATH.exists() else 'defaults'})")
+    for f in dataclasses.fields(Config):
+        value = getattr(CFG, f.name)
+        if isinstance(value, tuple):
+            value = [str(v) for v in value]
+        print(f"{f.name} = {json.dumps(str(value) if isinstance(value, Path) else value)}")
+    print("next: `diskguard config --init` writes a commented template")
     return 0
 
 
@@ -1128,10 +1589,11 @@ LAUNCHD_PATH = ":".join(
 
 
 def launchd_jobs() -> dict[str, dict[str, object]]:
-    script = str(Path(__file__).resolve())
-    # Resolve python3 through PATH at run time so a Homebrew upgrade (which moves
-    # the Cellar path sys.executable points at) cannot break the schedule.
-    python = ["/usr/bin/env", "python3"]
+    # Prefer the installed entry point (uv tool / pipx), which pins a suitable
+    # interpreter. Fall back to running this file with python3 from PATH at run
+    # time, so a Homebrew upgrade moving sys.executable cannot break the jobs.
+    entry = shutil.which("diskguard")
+    program = [entry] if entry else ["/usr/bin/env", "python3", str(Path(__file__).resolve())]
     base = {
         "EnvironmentVariables": {"PATH": LAUNCHD_PATH, "HOME": str(HOME)},
         "ProcessType": "Background",
@@ -1141,17 +1603,24 @@ def launchd_jobs() -> dict[str, dict[str, object]]:
     return {
         "com.diskguard.chrome": {
             **base,
-            "ProgramArguments": [*python, script, "sweep", "--only", "chrome"],
-            "StartInterval": 1800,
+            "ProgramArguments": [*program, "sweep", "--only", "chrome"],
+            "StartInterval": 300,
             "StandardOutPath": str(CFG.log_dir / "chrome.out"),
             "StandardErrorPath": str(CFG.log_dir / "chrome.err"),
         },
         "com.diskguard.daily": {
             **base,
-            "ProgramArguments": [*python, script, "sweep"],
+            "ProgramArguments": [*program, "sweep"],
             "StartCalendarInterval": {"Hour": 3, "Minute": 30},
             "StandardOutPath": str(CFG.log_dir / "daily.out"),
             "StandardErrorPath": str(CFG.log_dir / "daily.err"),
+        },
+        "com.diskguard.watch": {
+            **base,
+            "ProgramArguments": [*program, "sweep", "--if-below", f"{CFG.low_space_gib:g}"],
+            "StartInterval": 3600,
+            "StandardOutPath": str(CFG.log_dir / "watch.out"),
+            "StandardErrorPath": str(CFG.log_dir / "watch.err"),
         },
     }
 
@@ -1190,7 +1659,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--only", help=f"comma list of: {','.join(SWEEPS)}")
     s.add_argument("--verbose", action="store_true")
+    s.add_argument(
+        "--if-below", type=float, metavar="GIB", help="do nothing unless free space is below GIB"
+    )
     s.set_defaults(func=cmd_sweep)
+    rp = sub.add_parser("report", help="where the space is, by category, with how to reclaim it")
+    rp.add_argument("--category", choices=["ai", "dev-cache", "vm", "user"])
+    rp.add_argument("--min-mib", type=float, default=100, help="hide smaller locations")
+    rp.add_argument("--timeout", type=float, default=120, help="per-location sizing timeout (s)")
+    rp.set_defaults(func=cmd_report)
+    w = sub.add_parser("worktrees", help="list AI-agent worktrees and whether each is removable")
+    w.add_argument("--sizes", action="store_true", help="also size each worktree (slower)")
+    w.set_defaults(func=cmd_worktrees)
+    cf = sub.add_parser("config", help="show effective configuration")
+    cf.add_argument("--init", action="store_true", help="write a commented config template")
+    cf.set_defaults(func=cmd_config)
     a = sub.add_parser("archive", help="move paths to Drive (verified), then delete locally")
     a.add_argument("paths", nargs="+")
     a.add_argument("--keep", action="store_true", help="upload and verify but keep local copy")
@@ -1219,6 +1702,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if CONFIG_ERROR and args.cmd != "config":
+        print(f"error: invalid config: {CONFIG_ERROR}", file=sys.stderr)
+        print(
+            f"help: fix {CONFIG_PATH} (see `diskguard config --init` for the format)",
+            file=sys.stderr,
+        )
+        return 2
     return args.func(args) if args.cmd else cmd_status(args)
 
 

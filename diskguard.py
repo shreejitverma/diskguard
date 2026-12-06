@@ -24,9 +24,11 @@ import dataclasses
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import plistlib
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -109,31 +111,36 @@ ENV_OVERRIDES = {
 }
 
 
-def _coerce(name: str, value: object, default: object) -> object:
+def _coerce(name: str, value: object, default: object, *, from_env: bool = False) -> object:
     """Convert a TOML/env value to the type of the field's default, or raise."""
     if isinstance(default, Path):
-        if not isinstance(value, str):
-            raise ConfigError(f"{name}: expected a path string, got {value!r}")
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{name}: expected a non-empty path string, got {value!r}")
         return Path(value).expanduser()
-    if isinstance(default, bool):
-        if not isinstance(value, bool):
-            raise ConfigError(f"{name}: expected true/false, got {value!r}")
-        return value
     if isinstance(default, float):
-        try:
-            number = float(value)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            raise ConfigError(f"{name}: expected a number, got {value!r}") from None
+        if isinstance(value, bool):
+            raise ConfigError(f"{name}: expected a number, got {value!r}")
+        if from_env and isinstance(value, str):
+            try:
+                number = float(value)
+            except ValueError:
+                raise ConfigError(f"{name}: expected a number, got {value!r}") from None
+        elif isinstance(value, int | float):
+            number = float(value)
+        else:
+            raise ConfigError(f"{name}: expected a number, got {value!r}")
+        if not math.isfinite(number):
+            raise ConfigError(f"{name}: expected a finite number, got {value!r}")
         if number < 0:
             raise ConfigError(f"{name}: must be >= 0, got {number}")
         return number
     if isinstance(default, str):
-        if not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not value.strip():
             raise ConfigError(f"{name}: expected a non-empty string, got {value!r}")
         return value
     if isinstance(default, tuple):
-        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-            raise ConfigError(f"{name}: expected a list of strings, got {value!r}")
+        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+            raise ConfigError(f"{name}: expected a list of non-empty strings, got {value!r}")
         if name == "scan_roots":
             return tuple(Path(v).expanduser() for v in value)
         return tuple(value)
@@ -147,7 +154,7 @@ def load_config(path: Path = CONFIG_PATH, env: dict[str, str] | None = None) -> 
     base = Config()
     fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(Config)}
     values: dict[str, object] = {}
-    if path.exists():
+    if path.exists() or path.is_symlink():
         try:
             data = tomllib.loads(path.read_text())
         except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -161,7 +168,7 @@ def load_config(path: Path = CONFIG_PATH, env: dict[str, str] | None = None) -> 
             values[key] = _coerce(key, value, fields[key])
     for var, key in ENV_OVERRIDES.items():
         if env.get(var):
-            values[key] = _coerce(key, env[var], fields[key])
+            values[key] = _coerce(key, env[var], fields[key], from_env=True)
     sweeps = values.get("sweeps", base.sweeps)
     assert isinstance(sweeps, tuple)
     bad = [s for s in sweeps if s not in SWEEP_NAMES]
@@ -241,15 +248,11 @@ def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
 
-def dir_size(path: Path) -> int:
-    """Allocated bytes under path (apparent; APFS clones are counted per copy)."""
-    total = 0
-    for root, dirs, files in os.walk(path, onerror=lambda e: None):
-        for name in files:
-            with contextlib.suppress(OSError):
-                total += os.lstat(os.path.join(root, name)).st_blocks * 512
-        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
-    return total
+def _resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
 
 
 def remove_tree(path: Path) -> None:
@@ -263,7 +266,7 @@ def process_cwds() -> set[Path]:
     """Current working directories of every process we can see. Raises rather than
     returning an empty set, because an empty set would disable every in-use check."""
     out = run(["lsof", "-a", "-d", "cwd", "-Fn"], check=False, timeout=120).stdout
-    cwds = {Path(line[1:]) for line in out.splitlines() if line.startswith("n/")}
+    cwds = {_resolve(Path(line[1:])) for line in out.splitlines() if line.startswith("n/")}
     if not cwds:  # at minimum our own process has a cwd
         raise RuntimeError("lsof returned no process working directories")
     return cwds
@@ -279,7 +282,7 @@ def open_files(max_age: float = 60.0) -> tuple[str, ...]:
     than returning nothing, because an empty result disables in-use checks."""
     global _OPEN_FILES
     now = time.monotonic()
-    if _OPEN_FILES is not None and now - _OPEN_FILES[0] <= max_age:
+    if _OPEN_FILES is not None and max_age > 0 and now - _OPEN_FILES[0] <= max_age:
         return _OPEN_FILES[1]
     r = run(["lsof", "-Fn", "-w"], check=False, timeout=300)
     paths = tuple(line[1:] for line in r.stdout.splitlines() if line.startswith("n/"))
@@ -292,9 +295,9 @@ def open_files(max_age: float = 60.0) -> tuple[str, ...]:
 def open_paths_under(root: Path, max_age: float = 60.0) -> set[Path]:
     """Paths under root held open by any process (lsof reports resolved paths,
     so /var/... roots are matched through /private/var/... too)."""
-    prefixes = {str(root), str(root.resolve())}
+    prefixes = {str(root), str(_resolve(root))}
     return {
-        Path(p)
+        _resolve(Path(p))
         for p in open_files(max_age)
         if any(p == pre or p.startswith(pre + "/") for pre in prefixes)
     }
@@ -302,7 +305,8 @@ def open_paths_under(root: Path, max_age: float = 60.0) -> set[Path]:
 
 def in_use(path: Path, cwds: set[Path]) -> bool:
     """True if a process works inside path or holds a file under it open."""
-    return any(is_within(c, path) for c in cwds) or bool(open_paths_under(path))
+    resolved = _resolve(path)
+    return any(is_within(_resolve(c), resolved) for c in cwds) or bool(open_paths_under(path))
 
 
 def is_within(child: Path, parent: Path) -> bool:
@@ -334,7 +338,7 @@ class Result:
 
 
 def chrome_clone_roots() -> list[Path]:
-    temp = Path(run(["getconf", "DARWIN_USER_TEMP_DIR"]).stdout.strip())
+    temp = _resolve(Path(run(["getconf", "DARWIN_USER_TEMP_DIR"]).stdout.strip()))
     x_dir = temp.parent / "X"
     return sorted(x_dir.glob("*code_sign_clone*")) if x_dir.is_dir() else []
 
@@ -347,13 +351,27 @@ def sweep_chrome_clones(dry_run: bool) -> Result:
     for root in chrome_clone_roots():
         held = open_paths_under(root, max_age=0)  # always fresh before deleting
         for clone in root.glob("code_sign_clone.*"):
-            busy = any(is_within(p, clone) for p in held)
-            young = (now - clone.stat().st_mtime) < CFG.chrome_clone_min_age_min * 60
+            clone_r = _resolve(clone)
+            busy = any(is_within(p, clone_r) for p in held)
+            try:
+                mtime = clone.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                res.notes.append(f"failed {clone}: {exc}")
+                continue
+            young = (now - mtime) < CFG.chrome_clone_min_age_min * 60
             if busy or young:
                 res.skipped += 1
                 continue
             if not dry_run:
-                remove_tree(clone)
+                try:
+                    remove_tree(clone)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    res.notes.append(f"failed {clone}: {exc}")
+                    continue
             res.removed += 1
     return res
 
@@ -390,6 +408,23 @@ def list_worktrees(repo: Path) -> list[Worktree]:
     return trees
 
 
+def _gitfile_gitdir(gitfile: Path) -> Path | None:
+    try:
+        text = gitfile.read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("gitdir:"):
+            raw = line.split(":", 1)[1].strip()
+            if not raw:
+                return None
+            target = Path(raw)
+            if not target.is_absolute():
+                target = gitfile.parent / target
+            return _resolve(target)
+    return None
+
+
 def worktree_last_activity(path: Path) -> float:
     """Newest of: the worktree dir, HEAD and its reflog. Not the index: read-only
     commands such as `git status` rewrite it, which would reset the idle clock.
@@ -397,19 +432,30 @@ def worktree_last_activity(path: Path) -> float:
     stamps = [path.stat().st_mtime]
     gitdir_file = path / ".git"
     if gitdir_file.is_file():
-        gitdir = Path(gitdir_file.read_text().split("gitdir:", 1)[1].strip())
-        if not gitdir.is_absolute():
-            gitdir = (path / gitdir).resolve()
-        for name in ("HEAD", "logs/HEAD"):
-            p = gitdir / name
-            if p.exists():
-                stamps.append(p.stat().st_mtime)
+        gitdir = _gitfile_gitdir(gitdir_file)
+        if gitdir is not None:
+            for name in ("HEAD", "logs/HEAD"):
+                p = gitdir / name
+                if p.exists():
+                    stamps.append(p.stat().st_mtime)
     return max(stamps)
 
 
-# Ignored entries a worktree may hold and still be removed: regenerable output only.
-DISPOSABLE_IGNORED_NAMES = {*REGENERABLE, ".DS_Store", ".coverage", "coverage.xml", "htmlcov"}
-DISPOSABLE_IGNORED_SUFFIXES = (".pyc", ".pyo", ".egg-info")
+DISPOSABLE_IGNORED_FILES = {".DS_Store", ".coverage", "coverage.xml"}
+DISPOSABLE_IGNORED_SUFFIXES = (".pyc", ".pyo")
+
+
+def _is_disposable_ignored(entry_path: Path) -> bool:
+    if is_regenerable_dir(entry_path):
+        return True
+    return (
+        not entry_path.is_symlink()
+        and entry_path.is_file()
+        and (
+            entry_path.name in DISPOSABLE_IGNORED_FILES
+            or entry_path.name.endswith(DISPOSABLE_IGNORED_SUFFIXES)
+        )
+    )
 
 
 def worktree_blockers(path: Path) -> list[str]:
@@ -436,8 +482,7 @@ def worktree_blockers(path: Path) -> list[str]:
         if code != "!!":
             blockers.append(f"uncommitted: {entry}")
             continue
-        name = Path(entry).name
-        if name in DISPOSABLE_IGNORED_NAMES or name.endswith(DISPOSABLE_IGNORED_SUFFIXES):
+        if _is_disposable_ignored(path / entry):
             continue
         blockers.append(f"ignored data: {entry}")
     head = run(["git", "-C", str(path), "symbolic-ref", "-q", "HEAD"], check=False)
@@ -490,7 +535,8 @@ def classify_worktree(repo: Path, wt: Worktree, cwds: set[Path], now: float) -> 
     idle = age_days(worktree_last_activity(wt.path), now)
     if wt.locked:
         return WorktreeState(repo, wt, "locked", idle)
-    if any(is_within(c, wt.path) for c in cwds):
+    wt_r = _resolve(wt.path)
+    if any(is_within(_resolve(c), wt_r) for c in cwds):
         return WorktreeState(repo, wt, "in-use", idle)
     if idle < CFG.worktree_idle_days:
         return WorktreeState(repo, wt, "recent", idle)
@@ -538,14 +584,24 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
     return res
 
 
-def du_bytes(path: Path, timeout: float = 120) -> int | None:
-    """Apparent allocated size via du (fast, C). None if it timed out or failed."""
+def _du_measure(path: Path, timeout: float = 120) -> tuple[int | None, str]:
+    """Apparent allocated size via du (fast, C), plus a reason label on failure."""
     try:
         r = run(["du", "-sk", str(path)], check=False, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return None
+        return None, f">{timeout:g}s to size"
     head = r.stdout.split("\t", 1)[0].strip()
-    return int(head) * 1024 if head.isdigit() else None
+    if head.isdigit():
+        return int(head) * 1024, ""
+    err = r.stderr.strip().lower()
+    if "permission denied" in err or "operation not permitted" in err:
+        return None, "permission denied"
+    return None, "unreadable"
+
+
+def du_bytes(path: Path, timeout: float = 120) -> int | None:
+    """Apparent allocated size via du (fast, C). None if it timed out or failed."""
+    return _du_measure(path, timeout=timeout)[0]
 
 
 def cmd_worktrees(args: argparse.Namespace) -> int:
@@ -617,6 +673,15 @@ def regenerable_evidence(artifact: Path) -> bool:
     return not required or any((artifact.parent / f).exists() for f in required)
 
 
+def is_regenerable_dir(path: Path) -> bool:
+    return (
+        not path.is_symlink()
+        and path.is_dir()
+        and path.name in REGENERABLE
+        and regenerable_evidence(path)
+    )
+
+
 def project_last_activity(artifact: Path) -> float:
     """Newest mtime among the artifact's siblings (non-recursive) and its parent."""
     parent = artifact.parent
@@ -657,7 +722,7 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
     git repo are also kept while the repo itself has recent git activity, so an
     untouched package in an active monorepo keeps its install."""
     res = Result("stale-artifacts")
-    cwds = process_cwds()
+    cwds = {_resolve(c) for c in process_cwds()}
     now = time.time()
     for art in find_regenerable(CFG.scan_roots):
         if not regenerable_evidence(art):
@@ -666,7 +731,8 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
         if age_days(project_last_activity(art), now) < CFG.artifact_idle_days:
             res.skipped += 1
             continue
-        if any(is_within(c, art.parent) for c in cwds):
+        parent_r = _resolve(art.parent)
+        if any(is_within(c, parent_r) for c in cwds):
             res.skipped += 1
             continue
         if REGENERABLE[art.name]:
@@ -692,20 +758,65 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
 XCODE_DERIVED_DATA = HOME / "Library/Developer/Xcode/DerivedData"
 
 
+def _dir_active_since(root: Path, cutoff: float) -> bool:
+    if root.stat().st_mtime > cutoff:
+        return True
+    walk_failed = False
+
+    def on_error(_: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_error):
+        if walk_failed:
+            return True
+        for name in (*dirnames, *filenames):
+            try:
+                if os.lstat(os.path.join(dirpath, name)).st_mtime > cutoff:
+                    return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+    return walk_failed
+
+
 def sweep_xcode(dry_run: bool) -> Result:
     """Xcode DerivedData folders untouched for derived_data_idle_days (Xcode
     rebuilds them), and simulators whose runtime is no longer installed."""
     res = Result("xcode")
     now = time.time()
+    cutoff = now - CFG.derived_data_idle_days * 86400
     if XCODE_DERIVED_DATA.is_dir():
-        for d in sorted(XCODE_DERIVED_DATA.iterdir()):
-            if not d.is_dir() or d.name == "ModuleCache.noindex":
+        candidates = [
+            d
+            for d in sorted(XCODE_DERIVED_DATA.iterdir())
+            if not d.is_symlink() and d.is_dir() and d.name != "ModuleCache.noindex"
+        ]
+        held = open_paths_under(XCODE_DERIVED_DATA, max_age=0) if candidates else set()
+        for d in candidates:
+            d_r = _resolve(d)
+            if any(is_within(p, d_r) for p in held):
+                res.skipped += 1
                 continue
-            if age_days(d.stat().st_mtime, now) < CFG.derived_data_idle_days:
+            try:
+                active = _dir_active_since(d, cutoff)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                res.notes.append(f"failed {d}: {exc}")
+                continue
+            if active:
                 res.skipped += 1
                 continue
             if not dry_run:
-                remove_tree(d)
+                try:
+                    remove_tree(d)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    res.notes.append(f"failed {d}: {exc}")
+                    continue
             res.removed += 1
     if have("xcrun") and Path("/Applications/Xcode.app").exists():
         if dry_run:
@@ -850,7 +961,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         log(f"free: {fmt(after)} (dry run, nothing removed)")
     else:
         log(f"free: {fmt(before)} -> {fmt(after)} ({fmt(after - before)} reclaimed)")
-    if after < CFG.low_space_gib * GiB:
+    if not args.dry_run and not args.only and after < CFG.low_space_gib * GiB:
         notify("diskguard: low disk space", f"Only {fmt(after)} free after sweep.")
     return 1 if failed else 0
 
@@ -930,18 +1041,38 @@ class Pumped:
     stderr: dict[str, str]  # per stage, keyed by program name
 
 
+@dataclasses.dataclass(frozen=True)
+class StageResult:
+    name: str
+    role: str  # producer | consumer
+    returncode: int
+    stderr: str
+
+
+class PumpError(RuntimeError):
+    def __init__(self, stages: tuple[StageResult, ...], *, broken_pipe: bool) -> None:
+        self.stages = stages
+        self.broken_pipe = broken_pipe
+        failures = [
+            f"{s.name} exit {s.returncode}: {s.stderr.strip()[-500:]}"
+            for s in stages
+            if s.returncode != 0
+        ]
+        super().__init__("; ".join(failures))
+
+
 def pump(
     producers: list[list[str]], consumers: list[list[str]], *, cwd: Path | None = None
 ) -> Pumped:
     """Run `producers` as one pipeline and `consumers` as another, copying the
     producers' output into the consumers through this process so every byte is
     MD5-hashed and counted exactly once. stderr goes to temp files (no pipe
-    deadlock). Raises RuntimeError naming every stage that exited non-zero."""
-    procs: list[tuple[str, subprocess.Popen[bytes], IO[bytes]]] = []
+    deadlock). Raises PumpError naming every stage that exited non-zero."""
+    procs: list[tuple[str, str, subprocess.Popen[bytes], IO[bytes]]] = []
     with contextlib.ExitStack() as stack:
 
         def chain(
-            cmds: list[list[str]], first_stdin: int | None, last_stdout: int | None
+            cmds: list[list[str]], first_stdin: int | None, last_stdout: int | None, role: str
         ) -> tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]:
             first: subprocess.Popen[bytes] | None = None
             prev: subprocess.Popen[bytes] | None = None
@@ -950,7 +1081,7 @@ def pump(
                 stdout = last_stdout if i == len(cmds) - 1 else subprocess.PIPE
                 err = stack.enter_context(tempfile.TemporaryFile())
                 proc = subprocess.Popen(cmd, stdin=stdin, stdout=stdout, stderr=err, cwd=cwd)
-                procs.append((cmd[0], proc, err))
+                procs.append((cmd[0], role, proc, err))
                 if prev is not None and prev.stdout is not None:
                     prev.stdout.close()  # the child owns it now; lets SIGPIPE propagate
                 first = first or proc
@@ -960,33 +1091,38 @@ def pump(
 
         md5 = hashlib.md5()
         size = 0
+        broken_pipe = False
         try:
-            _, src = chain(producers, None, subprocess.PIPE)
-            sink, _ = chain(consumers, subprocess.PIPE, None)
+            _, src = chain(producers, None, subprocess.PIPE, "producer")
+            sink, _ = chain(consumers, subprocess.PIPE, None, "consumer")
             assert src.stdout is not None and sink.stdin is not None
             # A dead consumer surfaces as BrokenPipeError (on write or on close);
             # its exit code and stderr are reported below, which says more.
-            with src.stdout, contextlib.suppress(BrokenPipeError), sink.stdin:
-                while chunk := src.stdout.read(CHUNK):
-                    md5.update(chunk)
-                    size += len(chunk)
-                    sink.stdin.write(chunk)
+            with src.stdout:
+                try:
+                    with sink.stdin:
+                        while chunk := src.stdout.read(CHUNK):
+                            md5.update(chunk)
+                            size += len(chunk)
+                            sink.stdin.write(chunk)
+                except BrokenPipeError:
+                    broken_pipe = True
         except BaseException:
-            for _, proc, _ in procs:
+            for _, _, proc, _ in procs:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
             raise
-        failures = []
+        results: list[StageResult] = []
         stderr: dict[str, str] = {}
-        for name, proc, err in procs:
+        for name, role, proc, err in procs:
             proc.wait()
             err.seek(0)
-            stderr[name] = err.read().decode(errors="replace")
-            if proc.returncode != 0:
-                failures.append(f"{name} exit {proc.returncode}: {stderr[name].strip()[-500:]}")
-        if failures:
-            raise RuntimeError("; ".join(failures))
+            text = err.read().decode(errors="replace")
+            stderr[name] = text
+            results.append(StageResult(name, role, proc.returncode, text))
+        if any(s.returncode != 0 for s in results):
+            raise PumpError(tuple(results), broken_pipe=broken_pipe)
         return Pumped(md5.hexdigest(), size, stderr)
 
 
@@ -1011,20 +1147,36 @@ def scan_tree(path: Path, *, include_regenerable: bool) -> TreeScan:
         scan.bytes += st.st_blocks * 512
         scan.newest_change = max(scan.newest_change, st.st_mtime, st.st_ctime)
 
-    root_st = path.lstat()
+    try:
+        root_st = path.lstat()
+    except OSError as exc:
+        scan.problems.append(f"cannot stat {path}: {exc}")
+        return scan
     add(path, root_st)
     if not stat.S_ISDIR(root_st.st_mode):
         return scan
-    for dirpath, dirnames, filenames in os.walk(path, onerror=lambda e: None):
+
+    def on_walk_error(exc: OSError) -> None:
+        scan.problems.append(f"cannot read {exc.filename or path}: {exc}")
+
+    root_resolved = _resolve(path)
+    for dirpath, dirnames, filenames in os.walk(path, onerror=on_walk_error):
         here = Path(dirpath)
-        if (here / ".git").is_file():
-            scan.problems.append(f"{here} is a linked git worktree; use `git worktree remove`")
-        elif (here / ".git").is_dir() and has_worktrees(here):
+        git_entry = here / ".git"
+        if not git_entry.is_symlink() and git_entry.is_file():
+            gitdir = _gitfile_gitdir(git_entry)
+            if gitdir is None or not is_within(gitdir, root_resolved):
+                scan.problems.append(f"{here} is a linked git worktree; use `git worktree remove`")
+        elif not git_entry.is_symlink() and git_entry.is_dir() and has_worktrees(here):
             scan.problems.append(f"{here} has linked worktrees that depend on its .git")
         keep = []
         for d in sorted(dirnames):
             full = here / d
-            st = full.lstat()
+            try:
+                st = full.lstat()
+            except OSError as exc:
+                scan.problems.append(f"cannot stat {full}: {exc}")
+                continue
             if stat.S_ISLNK(st.st_mode):
                 add(full, st)  # archived as a link, never followed
                 continue
@@ -1062,6 +1214,27 @@ UPLOAD_ATTEMPTS = 4
 UPLOAD_BACKOFF_S = 30.0
 
 
+def _producer_pipe_death(stage: StageResult, broken_pipe: bool) -> bool:
+    if stage.returncode == 0:
+        return True
+    if stage.returncode == -signal.SIGPIPE:
+        return True
+    if not broken_pipe:
+        return False
+    err = stage.stderr.lower()
+    if "broken pipe" in err or "write error" in err:
+        return True
+    return stage.name == "zstd" and not err.strip()
+
+
+def _is_retryable_upload_error(exc: PumpError) -> bool:
+    consumers = [s for s in exc.stages if s.role == "consumer"]
+    if not any(s.returncode != 0 for s in consumers):
+        return False
+    producers = [s for s in exc.stages if s.role == "producer"]
+    return all(_producer_pipe_death(s, exc.broken_pipe) for s in producers)
+
+
 def upload_with_retry(path: Path, obj: str, entries: list[str]) -> Pumped:
     """Retry the whole stream when only the upload stage failed (rate limits,
     dropped connections). A tar or zstd failure is a local problem and is raised
@@ -1069,15 +1242,13 @@ def upload_with_retry(path: Path, obj: str, entries: list[str]) -> Pumped:
     for attempt in range(1, UPLOAD_ATTEMPTS + 1):
         try:
             return stream_archive(path, obj, entries)
-        except RuntimeError as exc:
-            msg = str(exc)
-            local_failure = msg.startswith(("tar exit", "zstd exit")) or "; tar exit" in msg
-            if local_failure or attempt == UPLOAD_ATTEMPTS:
+        except PumpError as exc:
+            if not _is_retryable_upload_error(exc) or attempt == UPLOAD_ATTEMPTS:
                 raise
             run(["rclone", "deletefile", obj], check=False, timeout=300)
             wait = UPLOAD_BACKOFF_S * 2 ** (attempt - 1)
             log(
-                f"archive: upload attempt {attempt} failed ({msg.splitlines()[0][:120]}); "
+                f"archive: upload attempt {attempt} failed ({str(exc).splitlines()[0][:120]}); "
                 f"retrying in {wait}s"
             )
             time.sleep(wait)
@@ -1104,7 +1275,7 @@ def archive_one(path: Path, *, keep: bool, dry_run: bool, include_regenerable: b
     if path in (HOME, Path("/")) or not is_within(path, HOME):
         log(f"archive: refusing {path}; only paths inside {HOME} are allowed")
         return False
-    if not include_regenerable and path.name in REGENERABLE and regenerable_evidence(path):
+    if not include_regenerable and is_regenerable_dir(path):
         log(
             f"archive: {path} is regenerable output; delete it instead, or pass "
             "--include-regenerable"
@@ -1159,7 +1330,7 @@ def archive_one(path: Path, *, keep: bool, dry_run: bool, include_regenerable: b
         return True
     # Anything written since tar started may be missing from (or torn in) the archive.
     after = scan_tree(path, include_regenerable=include_regenerable)
-    if after.newest_change > scan.newest_change or after.entries != scan.entries:
+    if after.problems or after.newest_change > scan.newest_change or after.entries != scan.entries:
         log(
             f"archive: {path} changed during upload; archive kept on Drive, local NOT deleted "
             "(re-run to archive the new state)"
@@ -1219,10 +1390,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
         return 2
     rec = max(recs, key=lambda r: r.created)
     dest_parent = Path(args.to).expanduser().resolve() if args.to else target.parent
-    if (dest_parent / target.name).exists():
-        print(
-            f"error: {dest_parent / target.name} exists; move it away or pass --to", file=sys.stderr
-        )
+    dest = dest_parent / target.name
+    if dest.exists() or dest.is_symlink():
+        print(f"error: {dest} exists; move it away or pass --to", file=sys.stderr)
         return 2
     dest_parent.mkdir(parents=True, exist_ok=True)
     log(f"restore: {rec.remote} -> {dest_parent / target.name}")
@@ -1278,7 +1448,7 @@ def last_used(path: Path) -> float:
             return dt.datetime.strptime(raw, "%Y-%m-%d %H:%M:%S %z").timestamp()
         except ValueError:
             pass
-    return path.stat().st_mtime
+    return path.lstat().st_mtime
 
 
 def repo_last_activity(repo: Path) -> float:
@@ -1296,7 +1466,10 @@ def has_file_newer_than(root: Path, cutoff: float) -> bool:
     metadata) was modified after cutoff. Directory mtimes are ignored because
     bulk tooling touches them without any real work happening."""
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
-        dirnames[:] = [d for d in dirnames if d not in NEVER_DESCEND and d not in REGENERABLE]
+        here = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames if d not in NEVER_DESCEND and not is_regenerable_dir(here / d)
+        ]
         for f in filenames:
             if f == ".DS_Store":
                 continue
@@ -1313,19 +1486,21 @@ def has_worktrees(repo: Path) -> bool:
 def cold_candidates(repo_days: float, download_days: float) -> list[tuple[Path, float, str]]:
     now = time.time()
     out: list[tuple[Path, float, str]] = []
-    for root in CFG.scan_roots:
-        for repo in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
-            if not (repo / ".git").exists() or has_worktrees(repo):
-                continue
-            idle = age_days(repo_last_activity(repo), now)
-            if idle >= repo_days and not has_file_newer_than(repo, now - repo_days * 86400):
-                out.append((repo, idle, "repo"))
+    for repo in iter_repos(CFG.scan_roots):
+        if has_worktrees(repo):
+            continue
+        idle = age_days(repo_last_activity(repo), now)
+        if idle >= repo_days and not has_file_newer_than(repo, now - repo_days * 86400):
+            out.append((repo, idle, "repo"))
     downloads = HOME / "Downloads"
     if downloads.is_dir():
         for item in sorted(downloads.iterdir()):
             if item.name.startswith("."):
                 continue
-            idle = age_days(last_used(item), now)
+            try:
+                idle = age_days(last_used(item), now)
+            except OSError:
+                continue
             if idle >= download_days:
                 out.append((item, idle, "download"))
     return out
@@ -1476,23 +1651,30 @@ def cmd_report(args: argparse.Namespace) -> int:
     if args.category:
         spots = [s for s in spots if s.category == args.category]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        sizes = list(pool.map(lambda sp: du_bytes(sp.path, timeout=args.timeout), spots))
-    rows = sorted(zip(spots, sizes, strict=True), key=lambda r: -(r[1] or 0))
+        measured = list(pool.map(lambda sp: _du_measure(sp.path, timeout=args.timeout), spots))
+    rows = sorted(
+        ((sp, b, reason) for sp, (b, reason) in zip(spots, measured, strict=True)),
+        key=lambda r: -(r[1] or 0),
+    )
     rows = [r for r in rows if (r[1] or 0) >= args.min_mib * 1024**2 or r[1] is None]
-    total = sum(b for _, b in rows if b)
+    clones = (
+        sum(len(list(r.glob("code_sign_clone.*"))) for r in chrome_clone_roots())
+        if args.category in (None, "ai")
+        else 0
+    )
+    total = sum(b for _, b, _ in rows if b)
     print(
         f"disk: {fmt(free_bytes())} free; {len(rows)} known locations hold {fmt(total)} "
         "(apparent size: APFS clones and sparse images can count more than once)"
     )
-    if not rows:
+    if not rows and not clones:
         print("0 locations above the size floor")
         return 0
     print("category\tsize\tlocation\tpath\thint")
-    for sp, b in rows:
-        size = fmt(b) if b is not None else f">{args.timeout:g}s to size"
+    for sp, b, reason in rows:
+        size = fmt(b) if b is not None else reason
         path = str(sp.path).replace(str(HOME), "~")
         print(f"{sp.category}\t{size}\t{sp.label}\t{path}\t{sp.hint}")
-    clones = sum(len(list(r.glob("code_sign_clone.*"))) for r in chrome_clone_roots())
     if clones:
         print(
             f"ai\t{clones} dirs\tleaked Chrome code-sign clones\t$TMPDIR/../X\t"
@@ -1516,7 +1698,7 @@ def cmd_status(_: argparse.Namespace) -> int:
     print(f"archives: {len(recs)} on {CFG.remote_base} ({fmt(sum(r.bytes for r in recs))})")
     remote_ok = (
         have("rclone")
-        and run(["rclone", "listremotes"], check=False).stdout.find(f"{CFG.remote}:") >= 0
+        and f"{CFG.remote}:" in run(["rclone", "listremotes"], check=False).stdout.splitlines()
     )
     print(f"remote '{CFG.remote}': {'configured' if remote_ok else 'NOT configured'}")
     cfg_state = "loaded" if CONFIG_PATH.exists() else "defaults (no file)"
@@ -1551,13 +1733,16 @@ CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults 
 
 def cmd_config(args: argparse.Namespace) -> int:
     if args.init:
-        if CONFIG_PATH.exists():
+        if CONFIG_PATH.exists() or CONFIG_PATH.is_symlink():
             print(f"error: {CONFIG_PATH} already exists", file=sys.stderr)
             return 2
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(CONFIG_TEMPLATE)
         print(f"wrote {CONFIG_PATH}")
         return 0
+    if CONFIG_ERROR:
+        print(f"error: invalid config: {CONFIG_ERROR}", file=sys.stderr)
+        return 2
     print(f"config: {CONFIG_PATH} ({'loaded' if CONFIG_PATH.exists() else 'defaults'})")
     for f in dataclasses.fields(Config):
         value = getattr(CFG, f.name)
@@ -1650,6 +1835,16 @@ def cmd_install(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- main
 
 
+def _nonneg_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number, got {raw!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"expected a finite number >= 0, got {raw!r}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="diskguard", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -1660,13 +1855,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--only", help=f"comma list of: {','.join(SWEEPS)}")
     s.add_argument("--verbose", action="store_true")
     s.add_argument(
-        "--if-below", type=float, metavar="GIB", help="do nothing unless free space is below GIB"
+        "--if-below",
+        type=_nonneg_float,
+        metavar="GIB",
+        help="do nothing unless free space is below GIB",
     )
     s.set_defaults(func=cmd_sweep)
     rp = sub.add_parser("report", help="where the space is, by category, with how to reclaim it")
     rp.add_argument("--category", choices=["ai", "dev-cache", "vm", "user"])
-    rp.add_argument("--min-mib", type=float, default=100, help="hide smaller locations")
-    rp.add_argument("--timeout", type=float, default=120, help="per-location sizing timeout (s)")
+    rp.add_argument("--min-mib", type=_nonneg_float, default=100, help="hide smaller locations")
+    rp.add_argument(
+        "--timeout", type=_nonneg_float, default=120, help="per-location sizing timeout (s)"
+    )
     rp.set_defaults(func=cmd_report)
     w = sub.add_parser("worktrees", help="list AI-agent worktrees and whether each is removable")
     w.add_argument("--sizes", action="store_true", help="also size each worktree (slower)")
@@ -1690,8 +1890,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(func=cmd_restore)
     sub.add_parser("archives", help="list archived paths").set_defaults(func=cmd_archives)
     c = sub.add_parser("candidates", help="list cold repos and old downloads")
-    c.add_argument("--repo-days", type=float, default=90)
-    c.add_argument("--download-days", type=float, default=60)
+    c.add_argument("--repo-days", type=_nonneg_float, default=90)
+    c.add_argument("--download-days", type=_nonneg_float, default=60)
     c.set_defaults(func=cmd_candidates)
     sub.add_parser("status", help="disk status (default)").set_defaults(func=cmd_status)
     i = sub.add_parser("install", help="install (or --uninstall) the launchd schedule")

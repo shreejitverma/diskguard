@@ -275,29 +275,55 @@ def test_archive_upload_failure_keeps_local(env: Path, monkeypatch: pytest.Monke
     assert dg.read_manifest() == []
 
 
-def test_upload_retries_only_rclone_failures(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[int] = []
+@pytest.mark.skipif(
+    not all(shutil.which(t) for t in ("tar", "zstd")),
+    reason="tar and zstd required",
+)
+def test_upload_retries_only_rclone_failures(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = env / "data" / "big"
+    src.mkdir(parents=True)
+    (src / "blob.bin").write_bytes(os.urandom(4 * 1024 * 1024))
+    scan = dg.scan_tree(src, include_regenerable=False)
 
-    def flaky(path: Path, obj: str, entries: list[str]) -> dg.Pumped:
-        calls.append(1)
-        if len(calls) < 3:
-            raise RuntimeError("rclone exit 1: rateLimitExceeded")
-        return dg.Pumped("m", 1, {"tar": ""})
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    counter = tmp_path / "rcat_calls"
+    fake_rclone = fake_bin / "rclone"
+    fake_rclone.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "deletefile" ]; then exit 0; fi\n'
+        f'n=$(cat "{counter}" 2>/dev/null || echo 0)\n'
+        "n=$((n + 1))\n"
+        f'echo "$n" > "{counter}"\n'
+        'if [ "$n" -lt 3 ]; then\n'
+        "  dd bs=128 count=1 >/dev/null 2>&1\n"
+        '  echo "rateLimitExceeded" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        "cat >/dev/null\n"
+        "exit 0\n"
+    )
+    fake_rclone.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
 
-    monkeypatch.setattr(dg, "stream_archive", flaky)
-    assert dg.upload_with_retry(env, "x", []).md5 == "m"
-    assert len(calls) == 3
+    pumped = dg.upload_with_retry(src, "fake:out.tar.zst", scan.entries)
+    assert pumped.size > 0
+    assert int(counter.read_text().strip()) == 3
 
-    calls.clear()
-
-    def tar_broken(path: Path, obj: str, entries: list[str]) -> dg.Pumped:
-        calls.append(1)
-        raise RuntimeError("tar exit 1: Permission denied")
-
-    monkeypatch.setattr(dg, "stream_archive", tar_broken)
-    with pytest.raises(RuntimeError, match="tar exit"):
-        dg.upload_with_retry(env, "x", [])
-    assert len(calls) == 1
+    counter.write_text("0\n")
+    fake_rclone.write_text(
+        "#!/bin/sh\n"
+        f'n=$(cat "{counter}" 2>/dev/null || echo 0)\n'
+        f'echo "$((n + 1))" > "{counter}"\n'
+        "cat >/dev/null\n"
+        "exit 0\n"
+    )
+    fake_rclone.chmod(0o755)
+    with pytest.raises(dg.PumpError, match="tar exit"):
+        dg.upload_with_retry(src, "fake:out.tar.zst", ["big/nonexistent-entry"])
+    assert int(counter.read_text().strip()) == 1
 
 
 def test_artifacts_kept_in_active_repo_but_swept_in_ignored_tree(env: Path) -> None:
@@ -470,18 +496,47 @@ def test_load_config_file_then_env_precedence(tmp_path: Path) -> None:
     [
         ("remot = 'x'\n", "unknown key"),
         ("low_space_gib = 'lots'\n", "expected a number"),
+        ("low_space_gib = '80'\n", "expected a number"),
+        ("low_space_gib = true\n", "expected a number"),
+        ("worktree_idle_days = false\n", "expected a number"),
+        ("worktree_idle_days = nan\n", "finite number"),
+        ("worktree_idle_days = inf\n", "finite number"),
         ("low_space_gib = -1\n", "must be >= 0"),
-        ("scan_roots = '~/github'\n", "list of strings"),
+        ("state_dir = ''\n", "non-empty path"),
+        ("scan_roots = '~/github'\n", "list of non-empty strings"),
+        ("scan_roots = ['']\n", "list of non-empty strings"),
+        ("agent_worktree_markers = ['']\n", "list of non-empty strings"),
         ("sweeps = ['chrome', 'everything']\n", "unknown everything"),
         ("remote = \n", r"config\.toml: "),  # TOML syntax error names the file
     ],
-    ids=["unknown-key", "bad-number", "negative", "not-a-list", "bad-sweep", "syntax"],
+    ids=[
+        "unknown-key",
+        "bad-number",
+        "string-number",
+        "bool-true",
+        "bool-false",
+        "nan",
+        "inf",
+        "negative",
+        "empty-path",
+        "not-a-list",
+        "empty-scan-root",
+        "empty-marker",
+        "bad-sweep",
+        "syntax",
+    ],
 )
 def test_load_config_rejects_bad_input(tmp_path: Path, body: str, message: str) -> None:
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(body)
     with pytest.raises(dg.ConfigError, match=message):
         dg.load_config(cfg_file, env={})
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-5", "abc"])
+def test_load_config_rejects_bad_env_number(tmp_path: Path, raw: str) -> None:
+    with pytest.raises(dg.ConfigError):
+        dg.load_config(tmp_path / "absent.toml", env={"DISKGUARD_LOW_SPACE_GIB": raw})
 
 
 def test_missing_config_file_gives_defaults(tmp_path: Path) -> None:
@@ -620,3 +675,374 @@ def test_launchd_jobs_use_entry_point_and_low_space_watch(
         "80",
     ]
     assert jobs["com.diskguard.chrome"]["StartInterval"] == 300
+
+
+# ------------------------------------------------------------ additional regressions
+
+
+def test_chrome_sweep_detects_open_file_across_symlink_root(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_base = tmp_path / "private_var"
+    clone_dir_real = real_base / "X" / "com.google.Chrome.code_sign_clone"
+    busy_clone = clone_dir_real / "code_sign_clone.busy"
+    idle_clone = clone_dir_real / "code_sign_clone.idle"
+    busy_clone.mkdir(parents=True)
+    idle_clone.mkdir(parents=True)
+    (busy_clone / "app").write_text("x")
+    os.utime(busy_clone, (OLD, OLD))
+    os.utime(idle_clone, (OLD, OLD))
+
+    var_link = tmp_path / "var_alias"
+    var_link.symlink_to(real_base)
+    unresolved_root = var_link / "X" / "com.google.Chrome.code_sign_clone"
+
+    monkeypatch.setattr(dg, "chrome_clone_roots", lambda: [unresolved_root])
+    monkeypatch.setattr(
+        dg,
+        "open_files",
+        lambda max_age=60.0: (str(busy_clone.resolve() / "app"),),
+    )
+
+    res = dg.sweep_chrome_clones(dry_run=False)
+
+    assert busy_clone.exists()
+    assert not idle_clone.exists()
+    assert (res.removed, res.skipped) == (1, 1)
+
+
+def test_open_files_max_age_zero_bypasses_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"n/tmp/file-{calls}\n", stderr="")
+
+    monkeypatch.setattr(dg, "_OPEN_FILES", None)
+    monkeypatch.setattr(dg, "run", fake_run)
+    monkeypatch.setattr(dg.time, "monotonic", lambda: 100.0)
+
+    assert dg.open_files(max_age=0) == ("/tmp/file-1",)
+    assert dg.open_files(max_age=0) == ("/tmp/file-2",)
+    assert calls == 2
+
+
+def test_in_use_matches_resolved_cwd_against_symlink_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tmp_path / "real" / "proj"
+    real.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "real")
+    monkeypatch.setattr(dg, "open_files", lambda max_age=60.0: ())
+    assert dg.in_use(alias / "proj", {real.resolve()})
+
+
+def test_archive_refuses_unreadable_subdirectory_and_keeps_local(env: Path) -> None:
+    src = env / "data" / "proj"
+    secret = src / "locked"
+    secret.mkdir(parents=True)
+    (secret / "keep.txt").write_text("important\n")
+    secret.chmod(0o000)
+    try:
+        assert not dg.archive_one(src, keep=False, dry_run=False, include_regenerable=False)
+        assert src.exists()
+    finally:
+        secret.chmod(0o700)
+    assert (secret / "keep.txt").read_text() == "important\n"
+
+
+@needs_tools
+@pytest.mark.integration
+def test_archive_post_upload_rescan_keeps_local_on_walk_error(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = env / "data" / "proj"
+    sub = src / "empty_sub"
+    sub.mkdir(parents=True)
+    age(src)
+    real = dg.stream_archive
+
+    def lock_after_upload(path: Path, obj: str, entries: list[str]) -> dg.Pumped:
+        got = real(path, obj, entries)
+        sub.chmod(0o000)
+        return got
+
+    monkeypatch.setattr(dg, "stream_archive", lock_after_upload)
+    try:
+        assert not dg.archive_one(src, keep=False, dry_run=False, include_regenerable=False)
+        assert src.exists()
+    finally:
+        sub.chmod(0o700)
+
+
+def test_worktree_keeps_ignored_target_without_cargo_toml(env: Path) -> None:
+    repo = make_repo(env / "github" / "r")
+    (repo / ".gitignore").write_text("target\n.pytest_cache/\n.DS_Store\n*.pyc\n")
+    git("add", ".", cwd=repo)
+    git("commit", "-qm", "ignore", cwd=repo)
+
+    data_wt = add_worktree(repo, "data-target")
+    (data_wt / "target").mkdir()
+    (data_wt / "target" / "labels.csv").write_text("a,b\n")
+
+    file_wt = add_worktree(repo, "file-target")
+    (file_wt / "Cargo.toml").write_text("[package]\n")
+    git("add", "Cargo.toml", cwd=file_wt)
+    git("commit", "-qm", "cargo", cwd=file_wt)
+    (file_wt / "target").write_text("not a dir\n")
+
+    cache_wt = add_worktree(repo, "caches-only")
+    (cache_wt / ".pytest_cache").mkdir()
+    (cache_wt / ".DS_Store").write_bytes(b"x")
+    (cache_wt / "m.pyc").write_bytes(b"y")
+
+    for wt in (data_wt, file_wt, cache_wt):
+        backdate_worktree(wt)
+
+    res = dg.sweep_agent_worktrees(dry_run=False)
+
+    assert (data_wt / "target" / "labels.csv").read_text() == "a,b\n"
+    assert (file_wt / "target").read_text() == "not a dir\n"
+    assert not cache_wt.exists()
+    assert res.removed == 1
+    assert sum("ignored data: target" in n for n in res.notes) == 2
+
+
+def test_has_file_newer_than_checks_regenerable_evidence(env: Path) -> None:
+    repo = env / "github" / "ml"
+    (repo / "target").mkdir(parents=True)
+    (repo / "target" / "recent.csv").write_text("1,2\n")
+    cutoff = time.time() - 86400
+    assert dg.has_file_newer_than(repo, cutoff)
+    (repo / "Cargo.toml").write_text("[package]\n")
+    os.utime(repo / "Cargo.toml", (OLD, OLD))
+    assert not dg.has_file_newer_than(repo, cutoff)
+
+
+def test_cold_candidates_handles_missing_root_org_repos_and_broken_symlink(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org_repo = make_repo(env / "github" / "acme" / "old-service")
+    for p in (
+        org_repo,
+        org_repo / "README.md",
+        org_repo / ".git" / "HEAD",
+        org_repo / ".git" / "logs" / "HEAD",
+    ):
+        if p.exists():
+            os.utime(p, (OLD, OLD))
+
+    downloads = env / "Downloads"
+    downloads.mkdir()
+    broken = downloads / "dangling.dmg"
+    broken.symlink_to(env / "gone")
+    os.utime(broken, (OLD, OLD), follow_symlinks=False)
+
+    monkeypatch.setattr(
+        dg,
+        "CFG",
+        dg.Config(scan_roots=(env / "does-not-exist", env / "github")),
+    )
+    monkeypatch.setattr(
+        dg,
+        "run",
+        lambda cmd, **kw: (
+            subprocess.CompletedProcess(cmd, 0, stdout="(null)\n", stderr="")
+            if cmd[0] == "mdls"
+            else subprocess.run(
+                cmd, check=bool(kw.get("check", True)), text=True, capture_output=True
+            )
+        ),
+    )
+
+    cands = dg.cold_candidates(repo_days=30, download_days=30)
+    found = {(p, kind) for p, _, kind in cands}
+    assert (org_repo, "repo") in found
+    assert (broken, "download") in found
+
+
+def test_sweep_suppresses_low_space_notify_on_dry_run_and_only(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notices: list[tuple[str, str]] = []
+    monkeypatch.setattr(dg, "notify", lambda title, msg: notices.append((title, msg)))
+    monkeypatch.setattr(dg, "free_bytes", lambda *a: 10 * dg.GiB)
+    monkeypatch.setattr(
+        dg, "SWEEPS", dict.fromkeys(dg.SWEEP_NAMES, lambda dry_run: dg.Result("noop"))
+    )
+
+    assert dg.main(["sweep", "--dry-run"]) == 0
+    assert notices == []
+
+    assert dg.main(["sweep", "--only", "chrome"]) == 0
+    assert notices == []
+
+    assert dg.main(["sweep"]) == 0
+    assert len(notices) == 1
+
+
+def test_report_filters_chrome_clones_by_category_and_labels_permission_error(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone_root = env / "clones" / "com.google.Chrome.code_sign_clone"
+    (clone_root / "code_sign_clone.1").mkdir(parents=True)
+    monkeypatch.setattr(dg, "chrome_clone_roots", lambda: [clone_root])
+
+    locked = env / "locked"
+    locked.mkdir()
+    locked.chmod(0o000)
+    monkeypatch.setattr(
+        dg,
+        "known_spots",
+        lambda: [dg.Spot("user", "Trash", locked, "empty Trash")],
+    )
+    try:
+        assert dg.main(["report", "--category", "user", "--min-mib", "100"]) == 0
+        out = capsys.readouterr().out
+        assert "leaked Chrome code-sign clones" not in out
+        assert "permission denied" in out
+        assert ">120s to size" not in out
+
+        assert dg.main(["report", "--category", "ai", "--min-mib", "100"]) == 0
+        out_ai = capsys.readouterr().out
+        assert "leaked Chrome code-sign clones" in out_ai
+    finally:
+        locked.chmod(0o700)
+
+
+def test_cmd_config_reports_error_instead_of_loaded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(dg, "CONFIG_ERROR", "config.toml: low_space_gib: expected a number")
+    assert dg.main(["config"]) == 2
+    captured = capsys.readouterr()
+    assert "invalid config" in captured.err
+    assert "(loaded)" not in captured.out
+
+
+def test_xcode_sweep_skips_inner_activity_and_open_files(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dd = env / "DerivedData"
+    active_inner = dd / "ActiveInner-1"
+    (active_inner / "Logs").mkdir(parents=True)
+    (active_inner / "Logs" / "build.log").write_text("building\n")
+    os.utime(active_inner, (OLD, OLD))
+
+    busy = dd / "Busy-2"
+    busy.mkdir(parents=True)
+    (busy / "lock").write_text("open\n")
+    os.utime(busy / "lock", (OLD, OLD))
+    os.utime(busy, (OLD, OLD))
+
+    idle = dd / "Idle-3"
+    idle.mkdir(parents=True)
+    (idle / "old.o").write_text("x\n")
+    os.utime(idle / "old.o", (OLD, OLD))
+    os.utime(idle, (OLD, OLD))
+
+    monkeypatch.setattr(dg, "XCODE_DERIVED_DATA", dd)
+    monkeypatch.setattr(dg, "have", lambda tool: False)
+    monkeypatch.setattr(dg, "open_files", lambda max_age=60.0: (str(busy.resolve() / "lock"),))
+
+    res = dg.sweep_xcode(dry_run=False)
+
+    assert sorted(p.name for p in dd.iterdir()) == ["ActiveInner-1", "Busy-2"]
+    assert (res.removed, res.skipped) == (1, 2)
+
+
+def test_chrome_sweep_handles_vanished_clone(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = env / "clones" / "com.google.Chrome.code_sign_clone"
+    c1 = root / "code_sign_clone.1"
+    c2 = root / "code_sign_clone.2"
+    c1.mkdir(parents=True)
+    c2.mkdir(parents=True)
+    os.utime(c1, (OLD, OLD))
+    os.utime(c2, (OLD, OLD))
+
+    monkeypatch.setattr(dg, "chrome_clone_roots", lambda: [root])
+    monkeypatch.setattr(dg, "open_files", lambda max_age=60.0: ())
+    real_remove = dg.remove_tree
+
+    def vanish_first(p: Path) -> None:
+        if p == c1:
+            real_remove(p)
+            raise FileNotFoundError(p)
+        real_remove(p)
+
+    monkeypatch.setattr(dg, "remove_tree", vanish_first)
+
+    res = dg.sweep_chrome_clones(dry_run=False)
+
+    assert not c1.exists() and not c2.exists()
+    assert res.removed == 1
+
+
+def test_scan_tree_allows_git_submodules_but_rejects_worktrees(env: Path) -> None:
+    sub_src = make_repo(env / "sub_origin")
+    main_repo = make_repo(env / "data" / "main_repo")
+    git(
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        str(sub_src),
+        "vendor/sub",
+        cwd=main_repo,
+    )
+    git("commit", "-qm", "add submodule", cwd=main_repo)
+
+    scan = dg.scan_tree(main_repo, include_regenerable=False)
+    assert scan.problems == []
+
+    wt = add_worktree(main_repo, "linked")
+    wt_scan = dg.scan_tree(wt, include_regenerable=False)
+    assert any("linked git worktree" in p for p in wt_scan.problems)
+
+
+def test_status_matches_exact_rclone_remote_name(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(dg, "CFG", dg.Config(remote="gdrive", state_dir=env / "state"))
+    monkeypatch.setattr(dg, "chrome_clone_roots", lambda: [])
+    monkeypatch.setattr(dg, "have", lambda tool: tool == "rclone")
+    monkeypatch.setattr(
+        dg,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="mygdrive:\n", stderr=""),
+    )
+    assert dg.main(["status"]) == 0
+    assert "remote 'gdrive': NOT configured" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        dg,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="mygdrive:\ngdrive:\n", stderr=""
+        ),
+    )
+    assert dg.main(["status"]) == 0
+    assert "remote 'gdrive': configured" in capsys.readouterr().out
+
+
+def test_restore_refuses_to_overwrite_broken_symlink(env: Path) -> None:
+    src = env / "data" / "f.txt"
+    src.parent.mkdir(parents=True)
+    src.symlink_to(env / "does-not-exist")
+    dg.CFG.state_dir.mkdir(parents=True, exist_ok=True)
+    rec = dg.ArchiveRecord(
+        path=str(dg.canonical(src)),
+        remote=":local:/tmp/fake.tar.zst",
+        md5="0" * 32,
+        bytes=10,
+        source_bytes=10,
+        created="20260101T000000Z",
+        host=dg.CFG.host,
+        excludes=[],
+    )
+    dg.CFG.manifest.write_text(json.dumps(dg.dataclasses.asdict(rec)) + "\n")
+
+    assert dg.main(["restore", str(src)]) == 2
+    assert src.is_symlink() and not src.exists()

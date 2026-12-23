@@ -30,6 +30,7 @@ import dataclasses
 import datetime as dt
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -85,7 +86,7 @@ class Config:
     remote: str = "gdrive"
     remote_root: str = "MacArchive"
     state_dir: Path = HOME / ".local/share/diskguard"
-    log_dir: Path = HOME / "Library/Logs/diskguard"
+    log_dir: Path = HOME / ("Library/Logs/diskguard" if IS_MACOS else ".local/state/diskguard")
     low_space_gib: float = 80.0
     worktree_idle_days: float = 3.0
     artifact_idle_days: float = 21.0
@@ -320,7 +321,8 @@ def rotate_logs() -> None:
                 rotate(path)
 
 
-DATA_VOLUME = Path("/System/Volumes/Data")
+# macOS mounts a sealed system volume at /; user data lives on this one.
+DATA_VOLUME = Path("/System/Volumes/Data") if IS_MACOS else HOME
 
 
 def free_bytes(path: Path = DATA_VOLUME) -> int:
@@ -395,13 +397,47 @@ def _lsof_names(stdout: str) -> tuple[str, ...]:
 LSOF_ENV = {"LC_ALL": "en_US.UTF-8"}
 
 
+PROC = Path("/proc")
+
+
+def _proc_cwds() -> set[str]:
+    """Working directories from Linux's /proc, which needs no lsof. Processes of
+    other users are not readable; neither are they to an unprivileged lsof."""
+    found = set()
+    for link in PROC.glob("[0-9]*/cwd"):
+        with contextlib.suppress(OSError):
+            found.add(os.readlink(link))
+    return found
+
+
+def _proc_open_files() -> set[str]:
+    """Open and memory-mapped files from /proc. Mappings matter: a loaded shared
+    library or an mmapped model has no file descriptor left."""
+    found = set()
+    for pid in PROC.glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            for fd in os.scandir(pid / "fd"):
+                with contextlib.suppress(OSError):
+                    found.add(os.readlink(fd.path))
+        with contextlib.suppress(OSError):
+            for line in (pid / "maps").read_bytes().splitlines():
+                fields = line.split(maxsplit=5)
+                if len(fields) == 6:
+                    found.add(os.fsdecode(fields[5]))
+    return {p for p in found if p.startswith("/")}
+
+
 def process_cwds() -> set[Path]:
     """Current working directories of every process we can see. Raises rather than
     returning an empty set, because an empty set would disable every in-use check."""
-    r = run(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"], check=False, timeout=120, env=LSOF_ENV)
-    cwds = {_resolve(Path(p)) for p in _lsof_names(r.stdout)}
+    if IS_MACOS:
+        r = run(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"], check=False, timeout=120, env=LSOF_ENV)
+        names: Iterable[str] = _lsof_names(r.stdout)
+    else:
+        names = _proc_cwds()
+    cwds = {_resolve(Path(p)) for p in names}
     if not cwds:  # at minimum our own process has a cwd
-        raise RuntimeError("lsof returned no process working directories")
+        raise RuntimeError("found no process working directories")
     return cwds
 
 
@@ -409,7 +445,7 @@ _OPEN_FILES: tuple[float, tuple[str, ...]] | None = None
 
 
 def open_files(max_age: float = 5.0) -> tuple[str, ...]:
-    """Every path any process holds open (one system-wide lsof pass, cached for
+    """Every path any process holds open (one system-wide pass, cached for
     max_age seconds). `lsof +D <dir>` is avoided on purpose: it walks the whole
     tree and took over 10 minutes on a few hundred Chrome clones. Raises rather
     than returning nothing, because an empty result disables in-use checks.
@@ -418,10 +454,15 @@ def open_files(max_age: float = 5.0) -> tuple[str, ...]:
     now = time.monotonic()
     if _OPEN_FILES is not None and max_age > 0 and now - _OPEN_FILES[0] <= max_age:
         return _OPEN_FILES[1]
-    r = run(["lsof", "-nP", "-Fn", "-w"], check=False, timeout=300, env=LSOF_ENV)
-    paths = _lsof_names(r.stdout)
-    if r.returncode not in (0, 1) or not paths:
-        raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
+    if IS_MACOS:
+        r = run(["lsof", "-nP", "-Fn", "-w"], check=False, timeout=300, env=LSOF_ENV)
+        paths = _lsof_names(r.stdout)
+        if r.returncode not in (0, 1) or not paths:
+            raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
+    else:
+        paths = tuple(_proc_open_files())
+        if not paths:  # at minimum our own interpreter is mapped
+            raise RuntimeError(f"{PROC} lists no open files")
     _OPEN_FILES = (now, paths)
     return paths
 
@@ -456,9 +497,15 @@ def age_days(ts: float, now: float | None = None) -> float:
 
 
 def notify(title: str, message: str) -> None:
-    script = f"display notification {json.dumps(message)} with title {json.dumps(title)}"
+    if IS_MACOS:
+        script = f"display notification {json.dumps(message)} with title {json.dumps(title)}"
+        cmd = ["osascript", "-e", script]
+    elif have("notify-send"):
+        cmd = ["notify-send", title, message]
+    else:  # a server has no desktop; the log and `diskguard doctor` carry it
+        return
     with contextlib.suppress(subprocess.TimeoutExpired):
-        run(["osascript", "-e", script], check=False, timeout=10)
+        run(cmd, check=False, timeout=10)
 
 
 @dataclasses.dataclass
@@ -484,6 +531,8 @@ class Result:
 
 
 def chrome_clone_roots() -> list[Path]:
+    if not IS_MACOS:  # only macOS verifies code signatures, so only there does Chrome clone
+        return []
     temp = _resolve(Path(run(["getconf", "DARWIN_USER_TEMP_DIR"]).stdout.strip()))
     x_dir = temp.parent / "X"
     return sorted(x_dir.glob("*code_sign_clone*")) if x_dir.is_dir() else []
@@ -785,6 +834,8 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
 
 def _du_measure(path: Path, timeout: float = 120) -> tuple[int | None, str]:
     """Apparent allocated size via du (fast, C), plus a reason label on failure."""
+    if path.is_dir() and not os.access(path, os.R_OK | os.X_OK):
+        return None, "permission denied"  # GNU du would print the size of the bare folder
     try:
         r = run(["du", "-sk", str(path)], check=False, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1734,6 +1785,7 @@ class Pumped:
     md5: str
     size: int
     stderr: dict[str, str]  # per stage, keyed by program name
+    entries: int = 0  # members tar reports having written, when archiving
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1901,15 +1953,47 @@ def scan_tree(path: Path, *, include_regenerable: bool) -> TreeScan:
     return scan
 
 
+@functools.cache
+def _tar_flavor(executable: str) -> str:
+    version = run([executable, "--version"], check=False, timeout=30).stdout
+    for name, flavor in (("bsdtar", "bsd"), ("GNU tar", "gnu")):
+        if name in version:
+            return flavor
+    raise RuntimeError(f"{executable} is neither bsdtar nor GNU tar; install one of them")
+
+
+def tar_flavor() -> str:
+    """bsd or gnu. Asked, not assumed: Homebrew can put GNU tar first on a Mac's
+    PATH, and there -n means --seek instead of "do not recurse"."""
+    return _tar_flavor(shutil.which("tar") or "tar")
+
+
 def stream_archive(path: Path, obj: str, entries: list[str]) -> Pumped:
     """tar (exact entry list, no recursion) | zstd | (md5 + count) | rclone rcat."""
-    with tempfile.NamedTemporaryFile("wb", suffix=".lst") as lst:
+    zstd_cmd = ["zstd", "-q", "-T0", "-3", "--long=27", "-c"]
+    rcat_cmd = ["rclone", "rcat", "--drive-chunk-size", "256M", obj]
+    with (
+        tempfile.NamedTemporaryFile("wb", suffix=".lst") as lst,
+        tempfile.NamedTemporaryFile("rb", suffix=".idx") as index,
+    ):
         lst.write(b"".join(os.fsencode(e) + b"\0" for e in entries))
         lst.flush()
-        tar_cmd = ["tar", "-C", str(path.parent), "-n", "--null", "-T", lst.name, "-cvf", "-"]
-        zstd_cmd = ["zstd", "-q", "-T0", "-3", "--long=27", "-c"]
-        rcat_cmd = ["rclone", "rcat", "--drive-chunk-size", "256M", obj]
-        return pump([tar_cmd, zstd_cmd], [rcat_cmd])
+        source = ["-C", str(path.parent)]
+        if tar_flavor() == "bsd":
+            tar_cmd = ["tar", *source, "-n", "--null", "-T", lst.name, "-cvf", "-"]
+            pumped = pump([tar_cmd, zstd_cmd], [rcat_cmd])
+            return dataclasses.replace(pumped, entries=tar_added(pumped.stderr["tar"]))
+        # GNU tar prints bare names to stderr, where they cannot be told from its
+        # messages; the index file holds the names alone, one escaped line each.
+        tar_cmd = ["tar", *source, "--xattrs", "--no-recursion", "--null", "-T", lst.name]
+        tar_cmd += [f"--index-file={index.name}", "-cvf", "-"]
+        pumped = pump([tar_cmd, zstd_cmd], [rcat_cmd])
+        return dataclasses.replace(pumped, entries=sum(1 for _ in index))
+
+
+def extract_command(folder: Path) -> list[str]:
+    xattrs = ["--xattrs"] if tar_flavor() == "gnu" else []
+    return ["tar", "-C", str(folder), *xattrs, "-xpf", "-"]
 
 
 UPLOAD_ATTEMPTS = 4
@@ -2003,7 +2087,7 @@ def archive_one(path: Path, *, keep: bool, dry_run: bool, include_regenerable: b
     log(f"archive: {path} ({summary}) -> {obj}")
     t0 = time.time()
     pumped = upload_with_retry(path, obj, scan.entries)
-    added = tar_added(pumped.stderr["tar"])
+    added = pumped.entries
     server_md5, server_size = remote_md5(obj)
     if (server_md5, server_size) != (pumped.md5, pumped.size) or added != len(scan.entries):
         log(
@@ -2074,7 +2158,8 @@ def cmd_archive(args: argparse.Namespace) -> int:
 def preflight_remote() -> None:
     missing = [t for t in ("rclone", "zstd", "tar") if not have(t)]
     if missing:
-        sys.exit(f"error: missing tools: {', '.join(missing)} (brew install {' '.join(missing)})")
+        installer = "brew install" if IS_MACOS else "sudo apt install"
+        sys.exit(f"error: missing tools: {', '.join(missing)} ({installer} {' '.join(missing)})")
     r = run(["rclone", "about", f"{CFG.remote}:", "--json"], check=False, timeout=60)
     if r.returncode != 0:
         sys.exit(
@@ -2106,7 +2191,7 @@ def restore_archive(rec: ArchiveRecord, dest: Path) -> None:
     try:
         got = pump(
             [["rclone", "cat", rec.remote]],
-            [["zstd", "-q", "-d", "--long=27", "-c"], ["tar", "-C", str(staging), "-xpf", "-"]],
+            [["zstd", "-q", "-d", "--long=27", "-c"], extract_command(staging)],
         )
         if got.md5 != rec.md5:
             raise RuntimeError(f"md5 {got.md5} != recorded {rec.md5}")
@@ -2189,7 +2274,7 @@ def cmd_archives(args: argparse.Namespace) -> int:
     problems: list[tuple[ArchiveRecord, str]] | None = None
     if args.verify and recs:
         if not have("rclone"):
-            print("error: --verify needs rclone (brew install rclone)", file=sys.stderr)
+            print("error: --verify needs rclone (https://rclone.org/install)", file=sys.stderr)
             return 1
         try:
             problems = verify_archives(recs)
@@ -2233,7 +2318,11 @@ def cmd_archives(args: argparse.Namespace) -> int:
 
 
 def last_used(path: Path) -> float:
-    """Spotlight last-used date if known, else mtime."""
+    """Spotlight last-used date if known, else mtime. Linux has no Spotlight, but
+    its default relatime mounts refresh the access time at least daily."""
+    if not IS_MACOS:
+        st = path.lstat()
+        return max(st.st_atime, st.st_mtime)
     try:
         r = run(
             ["mdls", "-raw", "-name", "kMDItemLastUsedDate", str(path)], check=False, timeout=30
@@ -2333,7 +2422,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
 
 @dataclasses.dataclass(frozen=True)
 class Spot:
-    category: str  # ai | dev-cache | vm | user | system
+    category: str  # ai | dev-cache | vm | user
     label: str
     path: Path
     hint: str
@@ -2349,115 +2438,119 @@ def claude_cleanup_days() -> str:
 
 
 def known_spots() -> list[Spot]:
-    """Well-known places where space accumulates on a developer Mac, each with
+    """Well-known places where space accumulates on a developer machine, each with
     the safe way to reclaim it. Only existing paths are reported."""
     lib = HOME / "Library"
+    share = HOME / ".local/share"
     cache = HOME / ".cache"
-    return [
-        # AI workspace
-        Spot(
-            "ai",
-            "Claude Code transcripts",
-            HOME / ".claude/projects",
-            f"Claude Code deletes transcripts older than cleanupPeriodDays={claude_cleanup_days()}",
-        ),
-        Spot(
-            "ai",
+    caches = lib / "Caches" if IS_MACOS else cache  # where well-behaved tools keep caches
+    app_data = lib / "Application Support" if IS_MACOS else HOME / ".config"
+    transcripts = f"Claude Code deletes these after cleanupPeriodDays={claude_cleanup_days()}"
+    ai = [
+        ("Claude Code transcripts", HOME / ".claude/projects", transcripts),
+        (
             "Claude Code file history",
             HOME / ".claude/file-history",
             "checkpoints for /rewind; pruned with transcripts",
         ),
-        Spot("ai", "Codex sessions", HOME / ".codex/sessions", "old sessions are safe to archive"),
-        Spot(
-            "ai",
+        ("Codex sessions", HOME / ".codex/sessions", "old sessions are safe to archive"),
+        (
             "Gemini CLI temp and chats",
             HOME / ".gemini/tmp",
             "per-project chats/checkpoints; archive old project dirs",
         ),
-        Spot(
-            "ai",
-            "Ollama models",
-            HOME / ".ollama/models",
-            "`diskguard models`; `ollama rm <model>`",
-        ),
-        Spot(
-            "ai",
-            "Hugging Face cache",
-            cache / "huggingface",
-            "`diskguard models`; `hf cache rm <repo>`",
-        ),
-        Spot("ai", "LM Studio models", HOME / ".lmstudio/models", "remove unused models in-app"),
-        Spot(
-            "ai",
+        ("Copilot CLI sessions", HOME / ".copilot/session-state", "past sessions"),
+        ("opencode data", share / "opencode", "sessions and snapshots; `opencode session list`"),
+        ("Cursor data", app_data / "Cursor", "chats and workspace state; clear in-app"),
+        ("Ollama models", ollama_dir(), "`diskguard models`; `ollama rm <model>`"),
+        ("Hugging Face cache", hf_hub_dir().parent, "`diskguard models`; `hf cache rm <repo>`"),
+        ("LM Studio models", HOME / ".lmstudio/models", "remove unused models in-app"),
+        ("llama.cpp models", caches / "llama.cpp", "`diskguard models`"),
+        ("PyTorch hub", cache / "torch", "downloaded checkpoints; safe to delete when idle"),
+        ("Weights & Biases cache", caches / "wandb", "`wandb artifact cache cleanup 10GB`"),
+        (
             "treehouse worktree pools",
             HOME / ".treehouse",
             "`diskguard sweep --only treehouse`",
         ),
-        Spot(
-            "ai",
+        (
             "no-mistakes run worktrees",
             HOME / ".no-mistakes/worktrees",
             "managed by the no-mistakes daemon",
         ),
-        Spot("ai", "Puppeteer browsers", cache / "puppeteer", "old browser versions accumulate"),
-        Spot(
-            "ai",
+        ("Puppeteer browsers", cache / "puppeteer", "old browser versions accumulate"),
+        (
             "Playwright browsers",
-            lib / "Caches/ms-playwright",
+            caches / "ms-playwright",
             "`npx playwright uninstall` drops unused versions",
         ),
-        # Dev caches
-        Spot("dev-cache", "uv cache", cache / "uv", "`uv cache prune` (sweep caches)"),
-        Spot("dev-cache", "npm cache", HOME / ".npm", "`npm cache clean --force` above cap"),
-        Spot("dev-cache", "pnpm store", lib / "pnpm", "`pnpm store prune` (sweep caches)"),
-        Spot("dev-cache", "pip cache", lib / "Caches/pip", "`pip cache purge` above cap"),
-        Spot("dev-cache", "Go build cache", lib / "Caches/go-build", "`go clean -cache` above cap"),
-        Spot(
-            "dev-cache",
-            "Cargo registry",
-            HOME / ".cargo/registry",
-            "`cargo cache -a` (cargo-cache)",
-        ),
-        Spot("dev-cache", "Gradle caches", HOME / ".gradle/caches", "safe to delete when idle"),
-        Spot("dev-cache", "Homebrew cache", lib / "Caches/Homebrew", "`brew cleanup --prune=30`"),
-        Spot(
-            "dev-cache", "Xcode DerivedData", XCODE_DERIVED_DATA, "`diskguard sweep --only xcode`"
-        ),
-        Spot(
-            "dev-cache",
-            "iOS simulators",
-            lib / "Developer/CoreSimulator",
-            "`xcrun simctl delete unavailable`",
-        ),
-        # VMs and containers
-        Spot(
-            "vm",
-            "OrbStack",
-            lib / "Group Containers/HUAQ24HBR6.dev.orbstack",
-            "`docker system df`; sweep caches prunes old images and build cache",
-        ),
-        Spot(
-            "vm",
-            "Docker Desktop",
-            lib / "Containers/com.docker.docker",
-            "if unused, uninstall; else `docker system prune`",
-        ),
-        Spot("vm", "Colima", HOME / ".colima", "`colima delete` unused profiles"),
-        Spot("vm", "Lima", HOME / ".lima", "`limactl delete` unused instances"),
-        Spot("vm", "Tart VMs and images", HOME / ".tart", "`tart list`, `tart prune`"),
-        Spot("vm", "UTM", lib / "Containers/com.utmapp.UTM", "remove unused VMs in-app"),
-        Spot("vm", "Parallels", HOME / "Parallels", "remove unused VMs in-app"),
-        # User data (candidates for `diskguard archive`)
-        Spot("user", "Downloads", HOME / "Downloads", "`diskguard candidates` lists cold items"),
-        Spot("user", "Movies", HOME / "Movies", "archive to Drive"),
-        Spot(
-            "user",
-            "WhatsApp media",
-            lib / "Group Containers/group.net.whatsapp.WhatsApp.shared",
-            "WhatsApp > Settings > Storage",
-        ),
-        Spot("user", "Trash", HOME / ".Trash", "empty Trash"),
     ]
+    dev = [
+        ("uv cache", cache / "uv", "`uv cache prune` (sweep caches)"),
+        ("npm cache", HOME / ".npm", "`npm cache clean --force` above cap"),
+        ("pnpm store", (lib if IS_MACOS else share) / "pnpm", "`pnpm store prune` (sweep caches)"),
+        ("Bun cache", HOME / ".bun/install/cache", "`bun pm cache rm`"),
+        ("pip cache", caches / "pip", "`pip cache purge` above cap"),
+        ("Poetry cache", caches / "pypoetry", "`poetry cache clear --all .`"),
+        ("pre-commit environments", cache / "pre-commit", "`pre-commit gc`"),
+        ("Go build cache", caches / "go-build", "`go clean -cache` above cap"),
+        ("Cargo registry", HOME / ".cargo/registry", "`cargo cache -a` (cargo-cache)"),
+        ("Gradle caches", HOME / ".gradle/caches", "safe to delete when idle"),
+        *(
+            ("conda packages", HOME / name / "pkgs", "`conda clean --all`")
+            for name in ("miniconda3", "anaconda3", "miniforge3")
+        ),
+    ]
+    user = [
+        ("Downloads", HOME / "Downloads", "`diskguard candidates` lists cold items"),
+        ("Trash", HOME / ".Trash" if IS_MACOS else share / "Trash", "empty Trash"),
+    ]
+    vm = [
+        ("Colima", HOME / ".colima", "`colima delete` unused profiles"),
+        ("Lima", HOME / ".lima", "`limactl delete` unused instances"),
+    ]
+    if IS_MACOS:
+        dev += [
+            ("Homebrew cache", caches / "Homebrew", "`brew cleanup --prune=30`"),
+            ("Xcode DerivedData", XCODE_DERIVED_DATA, "`diskguard sweep --only xcode`"),
+            (
+                "iOS simulators",
+                lib / "Developer/CoreSimulator",
+                "`xcrun simctl delete unavailable`",
+            ),
+        ]
+        vm += [
+            (
+                "OrbStack",
+                lib / "Group Containers/HUAQ24HBR6.dev.orbstack",
+                "`docker system df`; sweep caches prunes old images and build cache",
+            ),
+            (
+                "Docker Desktop",
+                lib / "Containers/com.docker.docker",
+                "if unused, uninstall; else `docker system prune`",
+            ),
+            ("Tart VMs and images", HOME / ".tart", "`tart list`, `tart prune`"),
+            ("UTM", lib / "Containers/com.utmapp.UTM", "remove unused VMs in-app"),
+            ("Parallels", HOME / "Parallels", "remove unused VMs in-app"),
+        ]
+        user += [
+            ("Movies", HOME / "Movies", "`diskguard archive`"),
+            (
+                "WhatsApp media",
+                lib / "Group Containers/group.net.whatsapp.WhatsApp.shared",
+                "WhatsApp > Settings > Storage",
+            ),
+        ]
+    else:
+        docker = "`docker system df`; sweep caches prunes old images and build cache"
+        vm += [
+            ("Docker (system)", Path("/var/lib/docker"), docker),
+            ("Docker (rootless)", share / "docker", docker),
+            ("Podman", share / "containers", "`podman system prune`"),
+        ]
+    groups = {"ai": ai, "dev-cache": dev, "vm": vm, "user": user}
+    return [Spot(category, *spot) for category, spots in groups.items() for spot in spots]
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -2726,17 +2819,20 @@ def cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
-# ---------------------------------------------------------------- launchd
+# ---------------------------------------------------------------- schedule: launchd and systemd
 
 LAUNCH_AGENTS = HOME / "Library/LaunchAgents"
-LAUNCHD_PATH = ":".join(
+SYSTEMD_UNITS = HOME / ".config/systemd/user"
+# Schedulers start jobs with a bare PATH, so name every place these tools live.
+SCHEDULED_PATH = ":".join(
     [
         str(HOME / ".local/bin"),
+        str(HOME / ".cargo/bin"),
         str(HOME / "go/bin"),
         str(HOME / ".local/share/mise/shims"),
         f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin",
         "/nix/var/nix/profiles/default/bin",
-        "/opt/homebrew/bin",
+        *(["/opt/homebrew/bin"] if IS_MACOS else ["/home/linuxbrew/.linuxbrew/bin", "/snap/bin"]),
         "/usr/local/bin",
         "/usr/bin",
         "/bin",
@@ -2746,12 +2842,16 @@ LAUNCHD_PATH = ":".join(
 )
 
 
-def launchd_jobs() -> dict[str, dict[str, object]]:
-    # Prefer the installed entry point (uv tool / pipx), which pins a suitable
-    # interpreter. Fall back to running this file with python3 from PATH at run
-    # time, so a Homebrew upgrade moving sys.executable cannot break the jobs.
+def scheduled_program() -> list[str]:
+    """Prefer the installed entry point (uv tool / pipx), which pins a suitable
+    interpreter. Fall back to running this file with python3 from PATH at run time,
+    so a Homebrew upgrade moving sys.executable cannot break the jobs."""
     entry = shutil.which("diskguard")
-    program = [entry] if entry else ["/usr/bin/env", "python3", str(Path(__file__).resolve())]
+    return [entry] if entry else ["/usr/bin/env", "python3", str(Path(__file__).resolve())]
+
+
+def launchd_jobs() -> dict[str, dict[str, object]]:
+    program = scheduled_program()
     # ProcessType=Interactive and no LowPriorityIO: per launchd.plist(5) only
     # Interactive jobs get no resource limits; Background, LowPriorityIO and
     # Standard (the same as unset) all throttle this job's disk I/O. Measured on
@@ -2761,7 +2861,7 @@ def launchd_jobs() -> dict[str, dict[str, object]]:
     # sweep fall behind the leak. Nice 10 keeps CPU polite.
     # stdout is dropped because every line of it is already in diskguard.log.
     base = {
-        "EnvironmentVariables": {"PATH": LAUNCHD_PATH, "HOME": str(HOME)},
+        "EnvironmentVariables": {"PATH": SCHEDULED_PATH, "HOME": str(HOME)},
         "ProcessType": "Interactive",
         "Nice": 10,
     }
@@ -2794,40 +2894,79 @@ def expected_plists() -> dict[str, dict[str, object]]:
     return {label: {"Label": label, **job} for label, job in launchd_jobs().items()}
 
 
+def systemd_units() -> dict[str, str]:
+    """User units, by file name. There is no Chrome job: the leak is macOS-only.
+    Persistent=true runs a nightly sweep missed while the machine was off."""
+
+    def quote(arg: str) -> str:
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+        return '"' + escaped.replace("%", "%%").replace("$", "$$") + '"'
+
+    path = SCHEDULED_PATH.replace("%", "%%")
+    program = scheduled_program()
+    jobs = {
+        "daily": ("full sweep", ["sweep"], "OnCalendar=*-*-* 03:30:00\nPersistent=true"),
+        "watch": (
+            "sweep when free space is low",
+            ["sweep", "--if-below", f"{CFG.low_space_gib:g}"],
+            "OnActiveSec=1h\nOnUnitActiveSec=1h",
+        ),
+    }
+    units = {}
+    for name, (what, args, when) in jobs.items():
+        command = " ".join(quote(a) for a in [*program, *args])
+        units[f"diskguard-{name}.service"] = (
+            f"[Unit]\nDescription=diskguard: {what}\n\n"
+            f'[Service]\nType=oneshot\nNice=10\nEnvironment="PATH={path}"\n'
+            # stdout repeats diskguard.log; stderr goes to the journal
+            f"StandardOutput=null\nExecStart={command}\n"
+        )
+        units[f"diskguard-{name}.timer"] = (
+            f"[Unit]\nDescription=diskguard: {what}\n\n"
+            f"[Timer]\n{when}\n\n[Install]\nWantedBy=timers.target\n"
+        )
+    return units
+
+
 def installed_jobs() -> list[str]:
-    return sorted(p.stem for p in LAUNCH_AGENTS.glob("com.diskguard.*.plist"))
+    if IS_MACOS:
+        return sorted(p.stem for p in LAUNCH_AGENTS.glob("com.diskguard.*.plist"))
+    return sorted(p.name for p in SYSTEMD_UNITS.glob("diskguard-*.timer"))
 
 
 def stale_jobs() -> list[str]:
-    """Jobs whose file is missing or differs from what install would write now."""
-    stale = []
-    for label, job in expected_plists().items():
+    """Job files that are missing or differ from what install would write now."""
+
+    def read(path: Path) -> object:
         try:
-            current = plistlib.loads((LAUNCH_AGENTS / f"{label}.plist").read_bytes())
+            raw = path.read_bytes()
+            return plistlib.loads(raw) if path.suffix == ".plist" else raw.decode()
         except (OSError, ValueError, plistlib.InvalidFileException):
-            current = None
-        if current != job:
-            stale.append(label)
-    return stale
+            return None
+
+    if IS_MACOS:
+        plists = expected_plists().items()
+        return [name for name, job in plists if read(LAUNCH_AGENTS / f"{name}.plist") != job]
+    return [name for name, text in systemd_units().items() if read(SYSTEMD_UNITS / name) != text]
 
 
 def unloaded_jobs() -> list[str]:
-    domain = f"gui/{os.getuid()}"
-    return [
-        label
-        for label in expected_plists()
-        if run(["launchctl", "print", f"{domain}/{label}"], check=False).returncode != 0
-    ]
+    if IS_MACOS:
+        probe = ["launchctl", "print"]
+        names = {f"gui/{os.getuid()}/{label}": label for label in expected_plists()}
+    else:
+        probe = ["systemctl", "--user", "is-active", "--quiet"]
+        names = {unit: unit for unit in systemd_units() if unit.endswith(".timer")}
+    return [n for target, n in names.items() if run([*probe, target], check=False).returncode != 0]
 
 
-def cmd_install(args: argparse.Namespace) -> int:
-    CFG.log_dir.mkdir(parents=True, exist_ok=True)
+def install_launchd(uninstall: bool) -> int:
     LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
     domain = f"gui/{os.getuid()}"
     for label, job in expected_plists().items():
         plist = LAUNCH_AGENTS / f"{label}.plist"
         run(["launchctl", "bootout", f"{domain}/{label}"], check=False)
-        if args.uninstall:
+        if uninstall:
             plist.unlink(missing_ok=True)
             print(f"removed {label}")
             continue
@@ -2837,9 +2976,54 @@ def cmd_install(args: argparse.Namespace) -> int:
             print(f"error: launchctl bootstrap {label}: {r.stderr.strip()}", file=sys.stderr)
             return 1
         print(f"installed {label} -> {plist}")
-    if not args.uninstall:
-        print(f"logs: {CFG.log_dir}; next: `launchctl kickstart {domain}/com.diskguard.chrome`")
     return 0
+
+
+def install_systemd(uninstall: bool) -> int:
+    if not have("systemctl"):
+        nightly = shlex.join([*scheduled_program(), "sweep"])
+        print(
+            "error: systemctl not found, so there is no scheduler to install into\n"
+            f"help: add this line with `crontab -e` instead: 30 3 * * * {nightly}",
+            file=sys.stderr,
+        )
+        return 1
+    systemctl = ["systemctl", "--user"]
+    units = systemd_units()
+    timers = [name for name in units if name.endswith(".timer")]
+    if uninstall:
+        run([*systemctl, "disable", "--now", *timers], check=False)
+        for name in units:
+            (SYSTEMD_UNITS / name).unlink(missing_ok=True)
+            print(f"removed {name}")
+        run([*systemctl, "daemon-reload"], check=False)
+        return 0
+    SYSTEMD_UNITS.mkdir(parents=True, exist_ok=True)
+    for name, text in units.items():
+        (SYSTEMD_UNITS / name).write_text(text)
+    for cmd in (["daemon-reload"], ["enable", *timers], ["restart", *timers]):
+        r = run([*systemctl, *cmd], check=False)
+        if r.returncode != 0:
+            print(f"error: systemctl --user {cmd[0]}: {r.stderr.strip()}", file=sys.stderr)
+            return 1
+    for name in timers:
+        print(f"installed {name} -> {SYSTEMD_UNITS / name}")
+    if have("loginctl"):
+        user = str(os.getuid())
+        linger = run(["loginctl", "show-user", user, "-p", "Linger", "--value"], check=False)
+        if linger.stdout.strip() != "yes":
+            print(
+                "note: jobs run only while you are logged in; `loginctl enable-linger` on a server"
+            )
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    CFG.log_dir.mkdir(parents=True, exist_ok=True)
+    code = install_launchd(args.uninstall) if IS_MACOS else install_systemd(args.uninstall)
+    if code == 0 and not args.uninstall:
+        print(f"logs: {tilde(CFG.log_dir)}; next: `diskguard doctor`")
+    return code
 
 
 # ---------------------------------------------------------------- main
@@ -2935,7 +3119,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.set_defaults(func=cmd_candidates)
     st = sub.add_parser("status", parents=[as_json], help="disk status (default)")
     st.set_defaults(func=cmd_status)
-    i = sub.add_parser("install", help="install (or --uninstall) the launchd schedule")
+    i = sub.add_parser("install", help="install (or --uninstall) the schedule")
     i.add_argument("--uninstall", action="store_true")
     i.set_defaults(func=cmd_install)
     return p

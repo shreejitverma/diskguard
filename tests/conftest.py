@@ -37,11 +37,13 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ),
     )
     monkeypatch.setattr(dg, "CONFIG_ERROR", None)
+    monkeypatch.setattr(dg, "_JSON_MODE", False)
     monkeypatch.setattr(dg, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(dg, "notify", lambda *a: None)
     monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
     monkeypatch.setattr(dg, "MIRROR_BACKOFF_S", 0.0)
     monkeypatch.setattr(dg, "LAUNCH_AGENTS", home / "Library/LaunchAgents")
+    monkeypatch.setattr(dg, "SYSTEMD_UNITS", home / ".config/systemd/user")
     for var in ("HF_HOME", "HF_HUB_CACHE", "OLLAMA_MODELS"):
         monkeypatch.delenv(var, raising=False)
     return home
@@ -58,6 +60,8 @@ def make_repo(path: Path) -> Path:
     git("init", "-q", "-b", "main", cwd=path)
     git("config", "user.email", "t@example.com", cwd=path)
     git("config", "user.name", "t", cwd=path)
+    # Detached auto-maintenance would run inside the repo and make it look in use.
+    git("config", "maintenance.auto", "false", cwd=path)
     (path / "README.md").write_text("hi\n")
     git("add", ".", cwd=path)
     git("commit", "-qm", "init", cwd=path)

@@ -1,0 +1,152 @@
+"""Behaviour that rests on the operating system: processes, tar and schedulers."""
+
+from __future__ import annotations
+
+import configparser
+import os
+import shutil
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+import pytest
+
+import diskguard as dg
+
+needs_pipeline = pytest.mark.skipif(
+    not all(shutil.which(t) for t in ("tar", "zstd", "rclone")), reason="needs tar, zstd, rclone"
+)
+
+
+def test_memory_mapped_file_without_a_descriptor_counts_as_open(tmp_path: Path) -> None:
+    """Inference servers mmap weights and close the file."""
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"\0" * 65536)
+    code = (
+        "import mmap, os, sys, time\n"
+        "fd = os.open(sys.argv[1], os.O_RDONLY)\n"
+        "m = mmap.mmap(fd, 0, prot=mmap.PROT_READ, trackfd=False)\n"
+        "os.close(fd); m[0]; print('up', flush=True); time.sleep(60)\n"
+    )
+    if sys.version_info < (3, 13):
+        pytest.skip("mmap(trackfd=False) needs Python 3.13")
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(weights)], stdout=subprocess.PIPE, text=True
+    ) as proc:
+        try:
+            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
+            assert weights.resolve() in dg.open_paths_under(tmp_path, max_age=0)
+        finally:
+            proc.kill()
+
+
+@needs_pipeline
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_archive_survives_hostile_file_names(
+    env: Path, monkeypatch: pytest.MonkeyPatch, locale: str
+) -> None:
+    """Agents and schedulers often run without a UTF-8 locale."""
+    monkeypatch.setenv("LC_ALL", locale)
+    src = env / "data/odd"
+    src.mkdir(parents=True)
+    names = ["a b", "-rf", "--checkpoint=1", "nl\nin name", "tar: fake", "é", "back\\slash", "a"]
+    for name in names:
+        (src / name).write_text(name)
+    (src / "link").symlink_to("a b")
+    (src / "empty").mkdir()
+
+    assert dg.archive_one(src, keep=False, dry_run=False, include_regenerable=False)
+    assert not src.exists()
+    assert dg.main(["restore", str(src)]) == 0
+
+    # bsdtar decomposes accents on macOS, whose file systems treat both forms as equal.
+    restored = {unicodedata.normalize("NFC", p.name) for p in src.iterdir()}
+    assert restored == {*names, "link", "empty"}
+    assert all((src / n).read_text() == n for n in names)
+    assert os.readlink(src / "link") == "a b"
+
+
+def test_an_unknown_tar_is_refused(tmp_path: Path) -> None:
+    fake = tmp_path / "tar"
+    fake.write_text("#!/bin/sh\necho 'tar (busybox) 1.37'\n")
+    fake.chmod(0o755)
+    with pytest.raises(RuntimeError, match="neither bsdtar nor GNU tar"):
+        dg._tar_flavor(str(fake))
+
+
+def parse_unit(text: str) -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(interpolation=None, strict=True)
+    parser.optionxform = str  # type: ignore[assignment,method-assign]
+    parser.read_string(text)
+    return parser
+
+
+def test_systemd_units_run_the_same_jobs_as_launchd(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dg.shutil, "which", lambda name: "/home/u/50% off/diskguard")
+    units = {name: parse_unit(text) for name, text in dg.systemd_units().items()}
+    assert set(units) == {
+        f"diskguard-{job}.{kind}" for job in ("daily", "watch") for kind in ("service", "timer")
+    }
+    daily = units["diskguard-daily.service"]["Service"]
+    assert daily["ExecStart"] == '"/home/u/50%% off/diskguard" "sweep"'
+    assert daily["Type"] == "oneshot"
+    watch = units["diskguard-watch.service"]["Service"]["ExecStart"]
+    assert watch.endswith('"sweep" "--if-below" "80"')
+    assert units["diskguard-daily.timer"]["Timer"]["Persistent"] == "true"
+    assert units["diskguard-watch.timer"]["Install"]["WantedBy"] == "timers.target"
+
+
+@pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="needs systemd")
+def test_systemd_accepts_the_units(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = tmp_path / "with space/diskguard"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.setattr(dg, "scheduled_program", lambda: [str(tool)])
+    for name, text in dg.systemd_units().items():
+        (tmp_path / name).write_text(text)
+    files = [str(tmp_path / name) for name in dg.systemd_units()]
+    r = subprocess.run(
+        ["systemd-analyze", "verify", "--user", "--man=no", *files],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "XDG_RUNTIME_DIR": str(tmp_path)},
+    )
+    complaints = [line for line in r.stderr.splitlines() if "diskguard" in line]
+    assert (r.returncode, complaints) == (0, []), r.stderr
+
+
+def test_systemd_install_then_doctor_then_uninstall(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools, calls = tmp_path / "bin", tmp_path / "calls"
+    tools.mkdir()
+    (tools / "systemctl").write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n')
+    (tools / "systemctl").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:/usr/bin:/bin")
+    monkeypatch.setattr(dg, "IS_MACOS", False)
+
+    assert dg.main(["install"]) == 0
+    assert "enable diskguard-daily.timer diskguard-watch.timer" in calls.read_text().replace(
+        "--user ", ""
+    )
+    assert dg.stale_jobs() == []
+    assert dg.installed_jobs() == ["diskguard-daily.timer", "diskguard-watch.timer"]
+    (dg.SYSTEMD_UNITS / "diskguard-watch.service").write_text("[Service]\nExecStart=/old\n")
+    assert dg.stale_jobs() == ["diskguard-watch.service"]
+    assert dg.main(["install", "--uninstall"]) == 0
+    assert list(dg.SYSTEMD_UNITS.iterdir()) == []
+
+
+def test_install_without_systemd_suggests_cron(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(dg, "IS_MACOS", False)
+    monkeypatch.setattr(dg, "have", lambda tool: False)
+    assert dg.main(["install"]) == 1
+    assert "30 3 * * * " in capsys.readouterr().err

@@ -671,6 +671,7 @@ def test_open_files_max_age_zero_bypasses_cache(monkeypatch: pytest.MonkeyPatch)
         return subprocess.CompletedProcess(cmd, 0, stdout=f"n/tmp/file-{calls}\n", stderr="")
 
     monkeypatch.setattr(dg, "_OPEN_FILES", None)
+    monkeypatch.setattr(dg, "IS_MACOS", True)
     monkeypatch.setattr(dg, "run", fake_run)
     monkeypatch.setattr(dg.time, "monotonic", lambda: 100.0)
 

@@ -1375,12 +1375,20 @@ def scheduled_commands(failures: list[str]) -> str:
 def process_commands() -> str:
     """Command lines of all visible processes. A program started as
     /x/.venv/bin/python from another folder may hold nothing under .venv open:
-    that path is a link to an interpreter elsewhere."""
+    that path is a link to an interpreter elsewhere. The Pythons of Homebrew and
+    python.org even replace it on their command line, and leave it only in the
+    variable __PYVENV_LAUNCHER__, which they add at the end of their environment."""
     if IS_MACOS:
-        r = _process_table(["ps", "-axww", "-o", "command="], timeout=60)
-        if r.returncode != 0:
-            raise RuntimeError(f"ps failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
-        return r.stdout
+        outputs = []
+        for flags in ("-axww", "-axwwE"):  # -E adds the environment
+            r = _process_table(["ps", flags, "-o", "command="], timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError(f"ps failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
+            outputs.append(r.stdout)
+        commands, with_environment = outputs
+        # Only that variable, because others such as PWD do not tell what is in use.
+        launchers = re.findall(r"__PYVENV_LAUNCHER__=(.*)", with_environment)
+        return "\n".join([commands, *launchers])
     lines = []
     for path in PROC.glob("[0-9]*/cmdline"):
         with contextlib.suppress(OSError):
@@ -2416,8 +2424,10 @@ def stream_archive(path: Path, obj: str, entries: list[str]) -> Pumped:
 
 
 def extract_command(folder: Path) -> list[str]:
+    """tar reading an archive from stdin, with --ignore-zeros to the end of the input:
+    bsdtar would stop at the end mark, and zstd die of SIGPIPE writing the padding."""
     xattrs = ["--xattrs"] if tar_flavor() == "gnu" else []
-    return ["tar", "-C", str(folder), *xattrs, "-xpf", "-"]
+    return ["tar", "-C", str(folder), *xattrs, "--ignore-zeros", "-xpf", "-"]
 
 
 UPLOAD_ATTEMPTS = 4

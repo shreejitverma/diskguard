@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
 import json
 import os
 import shutil
@@ -62,6 +63,25 @@ def test_archive_survives_hostile_file_names(
     assert restored == {*names, "link", "empty"}
     assert all((src / n).read_text() == n for n in names)
     assert os.readlink(src / "link") == "a b"
+
+
+@needs_pipeline
+def test_restore_reads_the_padding_after_the_end_of_an_archive(env: Path, tmp_path: Path) -> None:
+    """tar pads an archive to a full record. zstd must be able to write all of it."""
+    (tmp_path / "in/odd").mkdir(parents=True)
+    (tmp_path / "in/odd/a").write_text("a")
+    packed = tmp_path / "odd.tar.zst"
+    tar = ["tar", "-C", str(tmp_path / "in"), "-b", "2048", "-cf", "-", "odd"]  # 1 MiB records
+    raw = subprocess.run(tar, check=True, capture_output=True).stdout
+    assert len(raw) == 1024 * 1024
+    subprocess.run(["zstd", "-q", "-o", str(packed)], input=raw, check=True)
+    md5 = hashlib.md5(packed.read_bytes()).hexdigest()
+    dest = env / "data/odd"
+    record = dg.ArchiveRecord(
+        str(dest), f":local:{packed}", md5, packed.stat().st_size, 1, "20260101T000000Z", "h", []
+    )
+    dg.restore_archive(record, dest)
+    assert (dest / "a").read_text() == "a"
 
 
 def test_an_unknown_tar_is_refused(tmp_path: Path) -> None:

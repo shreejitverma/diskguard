@@ -49,6 +49,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import IO, Any
@@ -392,11 +393,32 @@ def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
 
-def _resolve(path: Path) -> Path:
+def on_disk(path: Path) -> Path:
+    """path as the kernel, and so lsof, spells it: without links and, on macOS, with
+    the letter case and accents stored on disk, where ~/projects may be ~/Projects.
+    Raises OSError if that cannot be told, because a guess would look unused."""
+    if sys.platform != "darwin":
+        return Path(os.path.realpath(path, strict=True))
+    fd = os.open(path, os.O_EVTONLY | os.O_NONBLOCK)
     try:
-        return path.resolve()
+        return Path(os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")))
+    finally:
+        os.close(fd)
+
+
+def _resolve(path: Path) -> Path:
+    """on_disk(path) or, for a path that is gone or closed to us, its best guess."""
+    try:
+        return on_disk(path)
     except OSError:
-        return path
+        return Path(os.path.realpath(path))
+
+
+def _fold(text: str) -> str:
+    """text without what macOS file systems ignore in names: case and accent form."""
+    if not IS_MACOS:
+        return text
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
 
 
 def remove_tree(path: Path) -> None:
@@ -489,7 +511,7 @@ def process_cwds() -> set[Path]:
     else:
         require_visible_processes()
         names = _proc_cwds()
-    cwds = {_resolve(Path(p)) for p in names}
+    cwds = {Path(p) for p in names}
     if not cwds:  # at minimum our own process has a cwd
         raise RuntimeError("found no process working directories")
     return cwds
@@ -523,20 +545,22 @@ def open_files(max_age: float = 5.0) -> tuple[str, ...]:
 
 
 def open_paths_under(root: Path, max_age: float = 5.0) -> set[Path]:
-    """Paths under root held open by any process (lsof reports resolved paths,
-    so /var/... roots are matched through /private/var/... too)."""
-    prefixes = {str(root), str(_resolve(root))}
-    return {
-        _resolve(Path(p))
-        for p in open_files(max_age)
-        if any(p == pre or p.startswith(pre + "/") for pre in prefixes)
-    }
+    """Paths under root held open by any process. Raises OSError if root cannot be
+    located on disk."""
+    top = str(on_disk(root))
+    return {Path(p) for p in open_files(max_age) if p == top or p.startswith(top + "/")}
 
 
 def in_use(path: Path, cwds: set[Path]) -> bool:
-    """True if a process works inside path or holds a file under it open."""
-    resolved = _resolve(path)
-    return any(is_within(_resolve(c), resolved) for c in cwds) or bool(open_paths_under(path))
+    """True if a process works inside path or holds a file under it open. Raises
+    OSError if path cannot be located on disk."""
+    try:
+        top = on_disk(path)
+    except FileNotFoundError:
+        if path.is_symlink():  # a link to nothing holds nothing to use
+            return False
+        raise
+    return any(is_within(c, top) for c in cwds) or bool(open_paths_under(path))
 
 
 def is_within(child: Path, parent: Path) -> bool:
@@ -618,15 +642,15 @@ def sweep_chrome_clones(dry_run: bool) -> Result:
     for root in chrome_clone_roots():
         held = open_paths_under(root, max_age=0)  # always fresh before deleting
         for clone in root.glob("code_sign_clone.*"):
-            clone_r = _resolve(clone)
-            busy = any(is_within(p, clone_r) for p in held)
             try:
+                clone_r = on_disk(clone)
                 mtime = clone.stat().st_mtime
             except FileNotFoundError:
                 continue
             except OSError as exc:
                 res.fail(f"{clone}: {exc}")
                 continue
+            busy = any(is_within(p, clone_r) for p in held)
             young = (now - mtime) < CFG.chrome_clone_min_age_min * 60
             if busy or young:
                 res.skipped += 1
@@ -934,8 +958,8 @@ def agent_worktrees(res: Result, now: float) -> Iterator[WorktreeState]:
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             res.fail(str(exc))
             continue
-        for wt in trees:
-            if wt.path == repo or not is_agent_worktree(wt.path) or not wt.path.exists():
+        for wt in trees[1:]:  # the first is the main checkout
+            if not is_agent_worktree(wt.path) or not wt.path.exists():
                 continue
             try:
                 yield classify_worktree(repo, wt, cwds, scheduled, not unread_jobs, now)
@@ -1369,15 +1393,17 @@ def project_roots(path: Path) -> set[Path]:
 
 def names_path(text: str, path: Path, *, from_home: bool = False) -> bool:
     """Whether text mentions path or anything under it, but not a longer name. With
-    from_home also relative to the home directory, where cron and systemd start jobs."""
-    spellings = {re.escape(str(p)) for p in (path, _resolve(path))}
+    from_home also relative to the home directory, where cron and systemd start jobs.
+    On macOS in any letter case, because a job works in any."""
+    spellings = {re.escape(_fold(str(p))) for p in (path, _resolve(path))}
     if from_home:
         spellings |= {
-            r"(?<![\w/.-])(?:\./)?" + re.escape(str(p.relative_to(home)))
+            r"(?<![\w/.-])(?:\./)?" + re.escape(_fold(str(p.relative_to(home))))
             for p, home in ((path, HOME), (_resolve(path), _resolve(HOME)))
             if p != home and is_within(p, home)
         }
-    return any(re.search(spelling + r"(?![\w.-])", text) for spelling in spellings)
+    folded = _fold(text)
+    return any(re.search(spelling + r"(?![\w.-])", folded) for spelling in spellings)
 
 
 def used_by(roots: set[Path], cwds: set[Path], scheduled: str) -> str:
@@ -1385,7 +1411,8 @@ def used_by(roots: set[Path], cwds: set[Path], scheduled: str) -> str:
     "". A process does if it works in the folder, has a file in it open or names it
     on its command line, which is read afresh on every call. Both sweeps decide by
     this, for the whole checkout: a program usually starts as a script or in a
-    working directory, and reaches .venv or node_modules from there."""
+    working directory, and reaches .venv or node_modules from there. Raises OSError
+    if a folder cannot be located on disk."""
     if any(in_use(root, cwds) for root in roots):
         return "a process"
     if any(names_path(scheduled, root, from_home=True) for root in roots):
@@ -1424,18 +1451,17 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
     unreadable: list[str] = []
     for art in find_regenerable(CFG.scan_roots, unreadable):
         try:
-            stale = _artifact_is_stale(art, now)
-            roots = project_roots(art)
+            if not _artifact_is_stale(art, now) or (REGENERABLE[art.name] and not jobs_known):
+                res.skipped += 1
+                continue
+            user = used_by(project_roots(art), cwds, scheduled)
         except FileNotFoundError:
             continue
         except (OSError, subprocess.TimeoutExpired) as exc:
             res.skipped += 1
             res.notes.append(f"kept {art}: cannot inspect: {exc}")
             continue
-        if not stale or (REGENERABLE[art.name] and not jobs_known):
-            res.skipped += 1
-            continue
-        if user := used_by(roots, cwds, scheduled):
+        if user:
             res.skipped += 1
             if REGENERABLE[art.name]:
                 res.notes.append(f"kept {art}: its project is used by {user}")
@@ -1498,12 +1524,9 @@ def sweep_xcode(dry_run: bool) -> Result:
         ]
         held = open_paths_under(XCODE_DERIVED_DATA, max_age=0) if candidates else set()
         for d in candidates:
-            d_r = _resolve(d)
-            if any(is_within(p, d_r) for p in held):
-                res.skipped += 1
-                continue
             try:
-                active = _dir_active_since(d, cutoff)
+                d_r = on_disk(d)
+                active = any(is_within(p, d_r) for p in held) or _dir_active_since(d, cutoff)
             except FileNotFoundError:
                 continue
             except OSError as exc:
@@ -1783,12 +1806,14 @@ def sweep_partial_downloads(dry_run: bool) -> Result:
     for parts in partial_downloads():
         try:
             idle = age_days(max(p.lstat().st_mtime for p in parts), now)
+            fresh = idle < CFG.partial_download_idle_days
+            keep = fresh or any(open_paths_under(p) for p in parts)
         except FileNotFoundError:
             continue
         except OSError as exc:
             res.fail(f"{parts[0]}: {exc}")
             continue
-        if idle < CFG.partial_download_idle_days or any(open_paths_under(p) for p in parts):
+        if keep:
             res.skipped += len(parts)
             continue
         for part in parts:

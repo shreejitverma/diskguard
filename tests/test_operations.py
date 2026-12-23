@@ -113,7 +113,6 @@ def test_unlisted_processes_fail_the_sweeps_and_keep_everything(
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="denied")
 
     monkeypatch.setattr(dg, "run", run)
-    monkeypatch.setattr(dg, "_OPEN_FILES", None)
     assert dg.main(["sweep", "--only", "worktrees,artifacts"]) == 1
     assert all(dg.last_run(name).failures for name in ("worktrees", "artifacts"))  # type: ignore[union-attr]
     assert wt.exists() and (project / "node_modules").exists()

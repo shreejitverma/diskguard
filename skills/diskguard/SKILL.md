@@ -11,7 +11,7 @@ These only read. Add `--json` to any of them for one JSON document with sizes in
 
 | Command | Answers |
 |---|---|
-| `diskguard` | free space, schedule, archives, failing sweeps |
+| `diskguard status` | free space, schedule, archives, failing sweeps |
 | `diskguard report [--category ai\|dev-cache\|vm\|user]` | what is big and how to reclaim it |
 | `diskguard worktrees [--sizes]` | each agent worktree, whether it is removable, and why not |
 | `diskguard models [--idle-days N]` | local model weights and the command that removes each |

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -25,6 +27,21 @@ def fake_tool(folder: Path, name: str, script: str) -> None:
     (folder / name).chmod(0o755)
 
 
+@contextlib.contextmanager
+def running(*command: str, cwd: Path | str = "/") -> Iterator[None]:
+    """A process that has printed `up`. diskguard remembers open files for a few
+    seconds, so forget them whenever a process comes or goes."""
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
+            dg._OPEN_FILES = None
+            yield
+        finally:
+            proc.kill()
+            proc.wait()
+            dg._OPEN_FILES = None
+
+
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A throwaway home with its own config, state, logs and local "remote"."""
@@ -44,6 +61,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ),
     )
     monkeypatch.setattr(dg, "CONFIG_ERROR", None)
+    monkeypatch.setattr(dg, "_OPEN_FILES", None)
     monkeypatch.setattr(dg, "_JSON_MODE", False)
     monkeypatch.setattr(dg, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(dg, "notify", lambda *a: None)

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import diskguard as dg
+from conftest import running
 
 CHECK_SCHEDULED_PROGRAM = dg.check_scheduled_program  # the env fixture replaces it
 needs_pipeline = pytest.mark.skipif(
@@ -33,14 +34,8 @@ def test_memory_mapped_file_without_a_descriptor_counts_as_open(env: Path, tmp_p
     )
     if sys.version_info < (3, 13):
         pytest.skip("mmap(trackfd=False) needs Python 3.13")
-    with subprocess.Popen(
-        [sys.executable, "-c", code, str(weights)], stdout=subprocess.PIPE, text=True
-    ) as proc:
-        try:
-            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
-            assert weights.resolve() in dg.open_paths_under(tmp_path, max_age=0)
-        finally:
-            proc.kill()
+    with running(sys.executable, "-c", code, str(weights)):
+        assert weights.resolve() in dg.open_paths_under(tmp_path)
 
 
 @needs_pipeline
@@ -96,7 +91,6 @@ def test_every_sweep_is_refused_in_a_container_unless_allowed(
     (tmp_path / "proc/self/ns/pid").symlink_to("pid:[4026532201]")
     monkeypatch.setattr(dg, "PROC", tmp_path / "proc")
     monkeypatch.setattr(dg, "IS_MACOS", False)
-    monkeypatch.setattr(dg, "_OPEN_FILES", None)
     monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, allow_container=False))
     assert dg.main(["sweep", *dry_run]) == 1
     assert ran == []

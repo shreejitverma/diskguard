@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from typing import Any
 import pytest
 
 import diskguard as dg
-from conftest import OLD, add_worktree, age, backdate_worktree, fake_tool, git, make_repo
+from conftest import OLD, add_worktree, age, backdate_worktree, fake_tool, git, make_repo, running
 
 
 def ignoring_repo(env: Path, *patterns: str) -> Path:
@@ -28,7 +29,11 @@ def ignoring_repo(env: Path, *patterns: str) -> Path:
     return repo
 
 
+SERVER = "import time\nprint('up', flush=True)\ntime.sleep(60)\n"
+
+
 def job_uses(art: Path, scheduled: str) -> bool:
+    art.parent.mkdir(parents=True, exist_ok=True)
     return dg.used_by(dg.project_roots(art), {Path("/")}, scheduled) == "a scheduled job"
 
 
@@ -44,37 +49,18 @@ def test_in_use_sees_non_ascii_paths_in_the_c_locale(
     held = project / "notizen.txt"
     for var in ("LANG", "LC_ALL", "LC_CTYPE"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(dg, "_OPEN_FILES", None)
     code = "import sys, time; f = open(sys.argv[1], 'w'); print('up', flush=True); time.sleep(60)"
-    with subprocess.Popen(
-        [sys.executable, "-X", "utf8", "-c", code, str(held)],
-        cwd=project,
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as proc:
-        try:
-            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
-            assert held.resolve() in dg.open_paths_under(project, max_age=0)
-            assert project.resolve() in dg.process_cwds()
-        finally:
-            proc.kill()
+    with running(sys.executable, "-X", "utf8", "-c", code, str(held), cwd=project):
+        assert held.resolve() in dg.open_paths_under(project)
+        assert project.resolve() in dg.process_cwds()
 
 
 def test_open_files_include_working_directories(env: Path, tmp_path: Path) -> None:
     """The check right before a deletion must see a shell that only sits in a folder."""
     project = tmp_path / "project"
     project.mkdir()
-    with subprocess.Popen(
-        [sys.executable, "-c", "print('up', flush=True); import time; time.sleep(60)"],
-        cwd=project,
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as proc:
-        try:
-            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
-            assert project.resolve() in dg.open_paths_under(project, max_age=0)
-        finally:
-            proc.kill()
+    with running(sys.executable, "-c", SERVER, cwd=project):
+        assert project.resolve() in dg.open_paths_under(project)
 
 
 def test_lsof_escapes_are_decoded() -> None:
@@ -532,30 +518,11 @@ def test_venv_of_a_running_program_is_kept(
     python = project / ".venv/bin/python"
     python.symlink_to(sys.executable)
     age(project)
-    with subprocess.Popen(
-        [str(python), "-c", "print('up', flush=True); import time; time.sleep(60)"],
-        cwd="/",
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as proc:
-        try:
-            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
-            dg.sweep_stale_artifacts(dry_run=False)
-            assert python.exists()
-        finally:
-            proc.kill()
+    with running(str(python), "-c", SERVER):
+        dg.sweep_stale_artifacts(dry_run=False)
+        assert python.exists()
     dg.sweep_stale_artifacts(dry_run=False)
     assert not python.exists()
-
-
-def running(*command: str, cwd: Path | str = "/") -> subprocess.Popen[str]:
-    """A process that has printed `up`, so its command line is in place."""
-    proc = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, text=True)
-    assert proc.stdout is not None and proc.stdout.readline() == "up\n"
-    return proc
-
-
-SERVER = "import time\nprint('up', flush=True)\ntime.sleep(60)\n"
 
 
 @pytest.mark.parametrize("kind", ["worktree", "plain", "monorepo"])
@@ -584,14 +551,11 @@ def test_running_program_keeps_every_install_of_its_project(
             os.utime(project / ".git" / name, (OLD, OLD))
     by_name = evidence == "command"
     argv = [str(project / "server.py")] if by_name else ["-c", SERVER]
-    with running(sys.executable, *argv, cwd="/" if by_name else project) as proc:
-        try:
-            res = dg.sweep_stale_artifacts(dry_run=False)
-            assert (res.removed, res.failures) == (0, [])
-            assert (package / "node_modules").exists()
-            assert any("used by a process" in n for n in res.notes)
-        finally:
-            proc.kill()
+    with running(sys.executable, *argv, cwd="/" if by_name else project):
+        res = dg.sweep_stale_artifacts(dry_run=False)
+        assert (res.removed, res.failures) == (0, [])
+        assert (package / "node_modules").exists()
+        assert any("used by a process" in n for n in res.notes)
     assert dg.sweep_stale_artifacts(dry_run=False).removed == 1
 
 
@@ -604,14 +568,10 @@ def test_program_of_the_main_checkout_or_the_scan_root_does_not_pin_a_worktree(e
     age(wt)
     backdate_worktree(wt)
     with (
-        running(sys.executable, str(repo / "server.py"), cwd=repo) as one,
-        running(sys.executable, "-c", SERVER, str(env / "github"), cwd=env / "github") as two,
+        running(sys.executable, str(repo / "server.py"), cwd=repo),
+        running(sys.executable, "-c", SERVER, str(env / "github"), cwd=env / "github"),
     ):
-        try:
-            assert dg.sweep_stale_artifacts(dry_run=False).targets == [wt / "node_modules"]
-        finally:
-            one.kill()
-            two.kill()
+        assert dg.sweep_stale_artifacts(dry_run=False).targets == [wt / "node_modules"]
 
 
 def test_relative_path_on_a_command_line_is_not_taken_for_one_in_the_home_folder(
@@ -622,11 +582,8 @@ def test_relative_path_on_a_command_line_is_not_taken_for_one_in_the_home_folder
     (project / "node_modules").mkdir(parents=True)
     (project / "package.json").write_text("{}")
     age(project)
-    with running(sys.executable, "-c", SERVER, "github/proj/server.js") as proc:
-        try:
-            assert dg.sweep_stale_artifacts(dry_run=False).removed == 1
-        finally:
-            proc.kill()
+    with running(sys.executable, "-c", SERVER, "github/proj/server.js"):
+        assert dg.sweep_stale_artifacts(dry_run=False).removed == 1
 
 
 def test_worktree_named_relative_to_home_by_a_job_is_kept(env: Path, tmp_path: Path) -> None:
@@ -648,18 +605,9 @@ def test_worktree_that_a_program_was_started_from_is_kept(env: Path) -> None:
     python.parent.mkdir(parents=True)
     python.symlink_to(sys.executable)
     backdate_worktree(wt)
-    with subprocess.Popen(
-        [str(python), "-c", "print('up', flush=True); import time; time.sleep(60)"],
-        cwd="/",
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as proc:
-        try:
-            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
-            assert dg.sweep_agent_worktrees(dry_run=False).removed == 0
-            assert python.exists()
-        finally:
-            proc.kill()
+    with running(str(python), "-c", SERVER):
+        assert dg.sweep_agent_worktrees(dry_run=False).removed == 0
+        assert python.exists()
     assert dg.sweep_agent_worktrees(dry_run=False).removed == 1
 
 
@@ -774,3 +722,132 @@ def test_unreadable_scan_root_fails_and_inner_folder_is_noted(env: Path) -> None
     finally:
         root.chmod(0o755)
         inner.chmod(0o755)
+
+
+# ------------------------------------------------------------ spelling of paths
+
+
+@pytest.fixture
+def any_case(env: Path) -> Path:
+    """A home whose file system takes ~/projects for ~/Projects, like most Macs."""
+    (env / "Projects").mkdir()
+    if not (env / "projects").exists():
+        pytest.skip("needs a case-insensitive file system")
+    return env
+
+
+def idle_install(project: Path) -> Path:
+    (project / ".venv").mkdir(parents=True)
+    (project / "pyproject.toml").write_text("")
+    age(project)
+    return project / ".venv"
+
+
+@pytest.mark.skipif(not dg.IS_MACOS, reason="other systems compare names exactly")
+def test_scan_root_in_another_letter_case_protects_what_is_in_use(
+    any_case: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default scan root is ~/projects, and a Mac opens ~/Projects for it."""
+    (any_case / "github").rmdir()
+    monkeypatch.setattr(
+        dg, "CFG", dg.dataclasses.replace(dg.CFG, scan_roots=dg.default_scan_roots())
+    )
+    root = any_case / "Projects"
+    installs = {n: idle_install(root / n) for n in ("cwd", "typed", "command", "job", "idle")}
+    wt = add_worktree(make_repo(root / "r"), "w")
+    backdate_worktree(wt)
+    agents = any_case / "Library/LaunchAgents"
+    agents.mkdir(parents=True)
+    (agents / "job.plist").write_bytes(plistlib.dumps({"WorkingDirectory": str(root / "job")}))
+    shout = str(any_case / "PROJECTS/Command/server.js")
+    with (
+        running(sys.executable, "-c", SERVER, cwd=root / "cwd"),
+        running(sys.executable, "-c", SERVER, cwd=any_case / "projects/TYPED"),
+        running(sys.executable, "-c", SERVER, shout),
+        running(sys.executable, "-c", SERVER, cwd=wt),
+    ):
+        artifacts = dg.sweep_stale_artifacts(dry_run=False)
+        worktrees = dg.sweep_agent_worktrees(dry_run=False)
+    assert artifacts.failures == worktrees.failures == []
+    assert {n for n, venv in installs.items() if not venv.exists()} == {"idle"}
+    assert wt.exists()
+
+
+@pytest.mark.skipif(not dg.IS_MACOS, reason="other systems compare names exactly")
+def test_scan_root_in_another_accent_form_protects_what_is_in_use(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    composed, decomposed = (unicodedata.normalize(f, "Büro") for f in ("NFC", "NFD"))
+    running_in, scheduled = (idle_install(env / composed / n) for n in ("cwd", "job"))
+    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, scan_roots=(env / decomposed,)))
+    unit = env / ".config/systemd/user/job.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"ExecStart=%h/{composed}/job/run.sh")
+    with running(sys.executable, "-c", SERVER, cwd=running_in.parent):
+        assert dg.sweep_stale_artifacts(dry_run=False).removed == 0
+    assert running_in.exists() and scheduled.exists()
+
+
+def test_archive_of_a_folder_in_use_is_refused_in_any_letter_case(
+    any_case: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = any_case / "Projects/Service"
+    project.mkdir()
+    typed = any_case / "projects/service"
+    with running(sys.executable, "-c", SERVER, cwd=project):
+        assert not dg.archive_one(typed, keep=False, dry_run=True, include_regenerable=False)
+        assert "in use by a running process" in capsys.readouterr().out
+    assert dg.archive_one(typed, keep=False, dry_run=True, include_regenerable=False)
+
+
+def test_letter_case_in_a_job_matters_only_where_the_file_system_ignores_it(env: Path) -> None:
+    """On Linux ~/github/App and ~/github/app are two projects."""
+    install = idle_install(env / "github/app")
+    assert job_uses(install, f"0 * * * * {env}/github/App/run.sh") is dg.IS_MACOS
+    assert job_uses(install, f"0 * * * * {env}/github/app/run.sh")
+
+
+def test_folder_that_cannot_be_located_on_disk_is_kept(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = idle_install(env / "github/web")
+    wt = add_worktree(make_repo(env / "github/r"), "w")
+    backdate_worktree(wt)
+    partial = env / ".ollama/models/blobs/sha256-aa-partial"
+    partial.parent.mkdir(parents=True)
+    partial.write_text("x")
+    os.utime(partial, (OLD, OLD))
+
+    def denied(path: Path) -> Path:
+        raise PermissionError(1, "Operation not permitted", str(path))
+
+    monkeypatch.setattr(dg, "on_disk", denied)
+    artifacts = dg.sweep_stale_artifacts(dry_run=False)
+    worktrees = dg.sweep_agent_worktrees(dry_run=False)
+    partials = dg.sweep_partial_downloads(dry_run=False)
+
+    assert install.exists() and wt.exists() and partial.exists()
+    assert any(str(install) in n and "cannot inspect" in n for n in artifacts.notes)
+    assert any(str(wt) in n and "cannot inspect" in n for n in worktrees.notes)
+    assert "Operation not permitted" in partials.failures[0]
+    assert dg.main(["archive", "--dry-run", str(install.parent)]) == 1
+
+
+def test_dangling_link_can_be_archived(env: Path) -> None:
+    link = env / "old-link"
+    link.symlink_to(env / "gone")
+    assert dg.archive_one(link, keep=False, dry_run=True, include_regenerable=False)
+
+
+def test_main_checkout_reached_through_a_link_is_not_taken_for_a_worktree(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git prints the real path, here one with an agent marker, not the scanned one."""
+    repo = make_repo(env / "real/.worktrees/r")
+    git("worktree", "add", "-q", "-b", "side", str(env / "side"), cwd=repo)
+    for path in (repo / ".git/HEAD", repo / ".git/logs/HEAD", repo):
+        os.utime(path, (OLD, OLD))
+    (env / "link").symlink_to(env / "real/.worktrees")
+    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, scan_roots=(env / "link",)))
+    res = dg.sweep_agent_worktrees(dry_run=False)
+    assert (res.removed, res.skipped, res.failures) == (0, 0, [])

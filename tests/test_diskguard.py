@@ -11,56 +11,7 @@ from pathlib import Path
 import pytest
 
 import diskguard as dg
-
-OLD = time.time() - 60 * 86400
-
-
-def age(path: Path, ts: float = OLD) -> None:
-    """Backdate path and, if a directory, everything directly inside it."""
-    targets = [path, *path.iterdir()] if path.is_dir() else [path]
-    for p in targets:
-        os.utime(p, (ts, ts), follow_symlinks=False)
-
-
-@pytest.fixture
-def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    home = tmp_path / "home"
-    (home / "github").mkdir(parents=True)
-    monkeypatch.setattr(dg, "HOME", home)
-    monkeypatch.setattr(
-        dg,
-        "CFG",
-        dg.Config(
-            remote=":local",
-            remote_root=str(tmp_path / "remote"),
-            state_dir=tmp_path / "state",
-            log_dir=tmp_path / "logs",
-            scan_roots=(home / "github",),
-        ),
-    )
-    monkeypatch.setattr(dg, "CONFIG_ERROR", None)
-    monkeypatch.setattr(dg, "CONFIG_PATH", tmp_path / "config.toml")
-    monkeypatch.setattr(dg, "notify", lambda *a: None)
-    monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
-    return home
-
-
-def git(*args: str, cwd: Path) -> str:
-    return subprocess.run(
-        ["git", *args], cwd=cwd, check=True, text=True, capture_output=True
-    ).stdout
-
-
-def make_repo(path: Path) -> Path:
-    path.mkdir(parents=True)
-    git("init", "-q", "-b", "main", cwd=path)
-    git("config", "user.email", "t@example.com", cwd=path)
-    git("config", "user.name", "t", cwd=path)
-    (path / "README.md").write_text("hi\n")
-    git("add", ".", cwd=path)
-    git("commit", "-qm", "init", cwd=path)
-    return path
-
+from conftest import OLD, add_worktree, age, backdate_worktree, git, make_repo
 
 # ------------------------------------------------------------ stale artifacts
 
@@ -114,20 +65,6 @@ def test_find_regenerable_skips_git_and_nested(env: Path) -> None:
 
 
 # ------------------------------------------------------------ agent worktrees
-
-
-def add_worktree(repo: Path, name: str) -> Path:
-    wt = repo / ".claude" / "worktrees" / name
-    git("worktree", "add", "-q", "-b", name, str(wt), cwd=repo)
-    return wt
-
-
-def backdate_worktree(wt: Path) -> None:
-    gitdir = Path((wt / ".git").read_text().split("gitdir:", 1)[1].strip())
-    for p in (gitdir / "index", gitdir / "HEAD", gitdir / "logs" / "HEAD"):
-        if p.exists():
-            os.utime(p, (OLD, OLD))
-    os.utime(wt, (OLD, OLD))
 
 
 def test_worktree_sweep_removes_clean_idle_keeps_branch_and_dirty(env: Path) -> None:
@@ -318,6 +255,7 @@ def test_upload_retries_only_rclone_failures(
     counter.write_text("0\n")
     fake_rclone.write_text(
         "#!/bin/sh\n"
+        '[ "$1" = rcat ] || exit 0\n'
         f'n=$(cat "{counter}" 2>/dev/null || echo 0)\n'
         f'echo "$((n + 1))" > "{counter}"\n'
         "cat >/dev/null\n"
@@ -508,6 +446,8 @@ def test_load_config_file_then_env_precedence(tmp_path: Path) -> None:
         ("state_dir = ''\n", "non-empty path"),
         ("scan_roots = '~/github'\n", "list of non-empty strings"),
         ("scan_roots = ['']\n", "list of non-empty strings"),
+        ("scan_roots = ['github']\n", "absolute path"),
+        ("log_dir = './logs'\n", "absolute path"),
         ("agent_worktree_markers = ['']\n", "list of non-empty strings"),
         ("sweeps = ['chrome', 'everything']\n", "unknown everything"),
         ("remote = \n", r"config\.toml: "),  # TOML syntax error names the file
@@ -524,6 +464,8 @@ def test_load_config_file_then_env_precedence(tmp_path: Path) -> None:
         "empty-path",
         "not-a-list",
         "empty-scan-root",
+        "relative-scan-root",
+        "relative-path",
         "empty-marker",
         "bad-sweep",
         "syntax",
@@ -547,6 +489,13 @@ def test_missing_config_file_gives_defaults(tmp_path: Path) -> None:
     assert cfg.remote == "gdrive" and cfg.sweeps == dg.SWEEP_NAMES
 
 
+def test_missing_config_file_named_by_the_environment_is_an_error(tmp_path: Path) -> None:
+    """Sweeping with the defaults could delete what that file says to keep."""
+    absent = tmp_path / "absent.toml"
+    with pytest.raises(dg.ConfigError, match=r"absent\.toml"):
+        dg.load_config(absent, env={"DISKGUARD_CONFIG": str(absent)})
+
+
 def test_cli_refuses_to_run_with_invalid_config(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -563,8 +512,36 @@ def test_iter_repos_finds_org_level_repos_without_entering_repos(env: Path) -> N
     make_repo(root / "solo")
     make_repo(root / "org" / "inner")
     make_repo(root / "solo" / "vendored")  # inside a repo: not a separate hit
-    found = [p.relative_to(root).as_posix() for p in dg.iter_repos([root])]
+    found = [p.relative_to(root).as_posix() for p in dg.iter_repos([root], [])]
     assert found == ["solo", "org/inner"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_unreadable_folder_hides_neither_its_siblings_nor_itself(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = env / "github"
+    make_repo(root / "a")
+    (root / "m").mkdir()
+    wt = add_worktree(make_repo(root / "z"), "w")
+    backdate_worktree(wt)
+    (root / "m").chmod(0)
+    try:
+        res = dg.sweep_agent_worktrees(dry_run=True)
+        assert (res.targets, res.failures) == ([wt], [])
+        assert any("1 folders cannot be read" in n and n.endswith("/m") for n in res.notes)
+        (root / "z/.git").chmod(0)
+        assert dg.main(["candidates", "--repo-days", "0"]) == 0
+        assert "2 folders cannot be read" in capsys.readouterr().err
+        root.chmod(0)
+        assert "cannot read scan root" in dg.sweep_agent_worktrees(dry_run=True).failures[0]
+        for command in ("worktrees", "candidates"):
+            assert dg.main([command]) == 1
+            assert "cannot read scan root" in capsys.readouterr().err
+    finally:
+        root.chmod(0o755)
+        (root / "z/.git").chmod(0o755)
+        (root / "m").chmod(0o755)
 
 
 def test_worktree_sweep_covers_other_agents_but_not_plain_worktrees(env: Path) -> None:
@@ -734,6 +711,7 @@ def test_open_files_max_age_zero_bypasses_cache(monkeypatch: pytest.MonkeyPatch)
         return subprocess.CompletedProcess(cmd, 0, stdout=f"n/tmp/file-{calls}\n", stderr="")
 
     monkeypatch.setattr(dg, "_OPEN_FILES", None)
+    monkeypatch.setattr(dg, "IS_MACOS", True)
     monkeypatch.setattr(dg, "run", fake_run)
     monkeypatch.setattr(dg.time, "monotonic", lambda: 100.0)
 
@@ -871,7 +849,7 @@ def test_cold_candidates_handles_missing_root_org_repos_and_broken_symlink(
         ),
     )
 
-    cands = dg.cold_candidates(repo_days=30, download_days=30)
+    cands = dg.cold_candidates(repo_days=30, download_days=30, res=dg.Result("c"))
     found = {(p, kind) for p, _, kind in cands}
     assert (org_repo, "repo") in found
     assert (broken, "download") in found
@@ -1105,7 +1083,7 @@ def test_artifact_sweep_survives_vanished_and_unreadable_projects(
     real_activity = dg.project_last_activity
     real_toplevel = dg.git_toplevel
 
-    def racing_find(roots: Iterable[Path]) -> Iterator[Path]:
+    def racing_find(roots: Iterable[Path], unreadable: list[str]) -> Iterator[Path]:
         for art in real_find(roots):
             if art.parent == projects["gone"]:
                 shutil.rmtree(art.parent)
@@ -1195,7 +1173,9 @@ def test_cache_sweep_continues_when_probes_time_out(monkeypatch: pytest.MonkeyPa
 
     res = dg.sweep_caches(dry_run=True)
 
-    assert res.notes == ["would run: uv cache prune"]
+    assert [n for n in res.notes if n.startswith("would run")] == ["would run: uv cache prune"]
+    assert any(n.startswith("docker is installed but not answering") for n in res.notes)
+    assert any("go env GOCACHE" in n for n in res.notes)
 
 
 def test_last_used_and_notify_tolerate_hung_subprocess(

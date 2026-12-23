@@ -1,9 +1,10 @@
 # diskguard
 
-Free your Mac's disk, and keep it free, when AI coding agents are building, testing, and browsing on it all day.
+Keep the disk of a machine that runs AI agents free, without losing anything you cannot rebuild.
 
-diskguard finds where the space went, reclaims what is provably regenerable on a schedule, manages the git worktrees your agents leave behind, and moves cold data to Google Drive (or any MD5-capable rclone remote) with end-to-end verification.
-It is a single stdlib-only Python file with no runtime dependencies.
+Coding agents leave full git checkouts, virtualenvs, browser copies, model weights and caches behind all day.
+diskguard finds where the space went, reclaims what is provably regenerable on a schedule, and moves cold data to Google Drive (or any MD5-capable rclone remote) with end-to-end verification.
+It runs on macOS and Linux, and is a single Python file with no runtime dependencies, so you can read all of it before you trust it with your disk.
 
 ```text
 $ diskguard report --category ai
@@ -23,9 +24,11 @@ These are the patterns diskguard was built from, measured on a 1 TB Mac that wen
 
 | Source | Mechanism | What diskguard does |
 |---|---|---|
-| Chrome `code_sign_clone` dirs | Chrome copies its app bundle to a temp dir for code-sign checks and deletes it only on a clean exit. Agent browser sessions (for example `chrome-devtools-mcp`) that kill Chrome leak one per launch, about 1.5 GB apparent each, at several per minute under load | `sweep --only chrome` every 5 minutes |
+| Chrome `code_sign_clone` dirs (macOS) | Chrome copies its app bundle to a temp dir for code-sign checks and deletes it only on a clean exit. Agent browser sessions (for example `chrome-devtools-mcp`) that kill Chrome leak one per launch, about 1.5 GB apparent each, at several per minute under load | `sweep --only chrome` every 5 minutes |
 | Agent git worktrees | Claude Code, Codex, Cursor, Gemini and Conductor create a full checkout per task and rarely remove it | `worktrees` lists them; the sweep removes clean, idle ones and keeps the branch |
-| Per-job virtualenvs and `node_modules` | Pipelines create a full environment per job | `sweep --only artifacts` removes them from idle projects |
+| Per-job virtualenvs and `node_modules` | Pipelines create a full environment per job | `sweep --only artifacts` removes them from idle projects, and sooner from idle agent worktrees |
+| Model weights | Hugging Face, Ollama, LM Studio and llama.cpp keep every model ever tried | `models` lists them by size and last use; it never deletes one |
+| Abandoned model downloads | An interrupted download leaves its partial file | `sweep --only partials` removes those idle for 3 days |
 | Docker images and build cache | Unbounded | `sweep --only caches` prunes by age |
 | uv, npm, pnpm, pip, Go, Homebrew, Xcode | Unbounded caches | Pruned, or cleared above a size cap |
 
@@ -36,31 +39,61 @@ diskguard reports reclaimed space from the volume's free-space counter before an
 
 ```sh
 uv tool install git+https://github.com/shreejitverma/diskguard   # or: pipx install git+...
-brew install rclone zstd                                           # only needed for archive/restore
-diskguard                                                          # status
-diskguard install                                                  # launchd schedule
+diskguard                    # status
+diskguard sweep --dry-run    # what it would reclaim, with sizes
+diskguard install            # schedule it: launchd on macOS, systemd user timers on Linux
+diskguard doctor             # check that everything works
 ```
 
-Requires macOS and Python 3.12+.
-It relies on bsdtar, `lsof`, `getconf DARWIN_USER_TEMP_DIR`, and launchd.
+It needs Python 3.12+ and git.
+Archiving also needs `rclone` and `zstd` (`brew install rclone zstd` or `sudo apt install rclone zstd`).
+After an upgrade, run `diskguard doctor`; it says when the schedule should be reinstalled.
 
 ## Commands
 
+Look (read-only):
+
 ```sh
-diskguard                          # status: free space, leaked clones, archives, schedule
+diskguard                          # free space, schedule, archives, failing sweeps
 diskguard report [--category ai|dev-cache|vm|user]   # where the space is, and how to reclaim it
-diskguard worktrees [--sizes]      # every AI-agent worktree and whether it is removable
-diskguard sweep --dry-run          # what would be reclaimed
-diskguard sweep [--only chrome,worktrees,treehouse,artifacts,xcode,caches] [--if-below GIB] [--verbose]
+diskguard worktrees [--sizes]      # every AI-agent worktree, and what keeps it from being removed
+diskguard models [--idle-days N]   # local model weights by size and last use
 diskguard candidates               # repos idle >= 90 days, downloads unused >= 60 days
-diskguard archive PATH... [--dry-run] [--keep] [--include-regenerable]
-diskguard archives                 # what is on the remote
-diskguard restore PATH [--to DIR]  # stream back, MD5-verified
-diskguard config [--init]          # effective configuration, or write a template
-diskguard install [--uninstall]    # launchd schedule
+diskguard archives [TEXT] [--verify]   # what is archived; --verify checks every MD5 on the remote
+diskguard history [--days N]       # what sweeps reclaimed, and how often each failed
+diskguard doctor                   # is diskguard itself healthy? exits 1 if not
+diskguard config                   # effective configuration
 ```
 
-Output is tab-separated with a summary line first and a `next:` hint last, so it reads well for people and for agents.
+Act:
+
+```sh
+diskguard sweep [--dry-run] [--only chrome,worktrees,treehouse,artifacts,partials,xcode,caches]
+                [--if-below GIB] [--verbose]
+diskguard archive PATH... [--dry-run] [--keep] [--include-regenerable]
+diskguard restore PATH [--to DIR]
+diskguard install [--uninstall]
+diskguard config --init            # write a commented config template
+```
+
+Exit codes: 0 success, 1 something failed or is unhealthy, 2 wrong usage or configuration.
+
+## For agents and scripts
+
+Text output is tab-separated with a summary line first and a `next:` hint last, so it reads well for people and for agents.
+`--json` on any read-only command except `config`, and on `sweep`, prints one document to stdout and sends progress to stderr:
+
+```sh
+diskguard status --json | jq '.free_bytes, .low, .failing_sweeps'
+diskguard worktrees --json | jq -r '.worktrees[] | select(.verdict == "removable") | .path'
+diskguard doctor --json || echo "needs attention"
+```
+
+Sizes are in bytes, ages in days, and times in ISO 8601.
+Within one `schema_version`, keys are added but never renamed or removed.
+
+[`skills/diskguard/SKILL.md`](skills/diskguard/SKILL.md) teaches an agent to look first, ask before deleting, and never force past a verdict.
+Copy the folder to `~/.claude/skills/` or wherever your agent loads skills from.
 
 ## Safety model
 
@@ -71,21 +104,30 @@ When in doubt, diskguard keeps the data and says why.
   - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so hand-made worktrees are never touched;
   - it is unlocked, and not the working directory of any process;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
-  - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
+  - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
   - HEAD is on a branch or contained in some ref, so detached commits are never orphaned.
 
   The branch is kept; recreate the checkout with `git worktree add <path> <branch>`.
 - **treehouse** pools are delegated to `treehouse prune`, which removes only merged, clean, idle, unleased worktrees.
 - **Artifacts** (`.venv`, `node_modules`, `target`, `.next`, caches, ...) are removed only with evidence they can be rebuilt (a lockfile or manifest beside them), after 21 idle days, outside any process's working directory.
+  One that a process has open, or that a launchd job, systemd user unit or crontab line names, is always kept.
   Dependency dirs in a git-tracked part of a repo are also kept while that repo has recent git activity.
+  In an unlocked, unused agent worktree they go after 3 idle days instead, even when the worktree itself must stay.
+- **Partial downloads** are only the files Hugging Face (`*.incomplete`) and Ollama (`*-partial*`) never load, once idle for 3 days and not open.
+- **Docker** is the one exception to the rule above: images that no container uses and that were created more than `docker_image_until` ago are pruned, including images you built and never pushed.
+  Raise `docker_image_until`, or leave `caches` out of `sweeps`, if you keep such images.
 - **Chrome clones** are removed only when older than 10 minutes and not held open by any process.
 - **Archives**:
-  - diskguard walks the tree itself and passes tar an exact entry list (`-n --null -T`), because bsdtar's `--exclude` is unanchored and would silently drop nested directories that share a name.
+  - diskguard walks the tree itself and passes tar an exact entry list because tar's `--exclude` is unanchored and would silently drop nested directories that share a name.
   - Regenerable dirs are left out only with the same evidence the artifact sweep requires, so a data folder named `target` is archived.
   - `tar | zstd | rclone rcat` is streamed through diskguard, which MD5-hashes every byte.
   - The local copy is deleted only after Drive's server-side MD5 and size match, tar's verbose entry count matches the planned list, a rescan shows nothing changed during the upload, nothing came into use, and the manifest is fsynced locally and mirrored to the remote.
   - A failure in any stage keeps the local copy and names the stage.
+  - `restore` extracts beside the target and renames it into place only after the MD5 matches, so a failed restore leaves nothing behind.
   - Uploads that fail only in rclone (rate limits, dropped connections) are retried with backoff.
+- **In-use checks** read every process you can see (`lsof` on macOS, `/proc` on Linux). If that fails, the sweep fails; it never assumes that nothing is in use.
+  Processes of other users are invisible to an unprivileged user, so do not point `scan_roots` at folders that other accounts work in.
+- **Failures are loud.** A step that fails makes the run exit 1, shows in `diskguard status`, and turns `diskguard doctor` unhealthy when it repeats.
 
 ## Archiving to Google Drive
 
@@ -114,20 +156,28 @@ Any rclone remote that reports an MD5 for streamed uploads works; diskguard refu
 
 ## Schedule
 
-`diskguard install` writes three launchd agents:
+`diskguard install` writes user-level jobs, never system ones:
 
 | Job | When | What |
 |---|---|---|
-| `com.diskguard.chrome` | every 5 min | Chrome clone sweep |
-| `com.diskguard.watch` | hourly | full sweep, only if free space is below `low_space_gib` |
-| `com.diskguard.daily` | 03:30 (runs on wake if missed) | full sweep, then a notification if still below `low_space_gib` |
+| `chrome` (macOS only) | every 5 min | Chrome clone sweep |
+| `watch` | hourly | full sweep, only if free space is below `low_space_gib` |
+| `daily` | 03:30 (caught up later if missed) | full sweep, then a notification if still below `low_space_gib` |
 
-The jobs run with `ProcessType` `Interactive` (unthrottled I/O) and `Nice` 10 to keep CPU use polite.
+Each sweep takes its own lock, so overlapping jobs never run the same sweep twice.
+Logs are in `~/Library/Logs/diskguard/` on macOS and `~/.local/state/diskguard/` on Linux; `diskguard.log` is the combined history, and each log is rotated at 5 MiB.
+
+**macOS.**
+The jobs are launchd agents named `com.diskguard.*`.
+They run with `ProcessType` `Interactive` (unthrottled I/O) and `Nice` 10 to keep CPU use polite.
 Per launchd.plist(5), `Background`, `LowPriorityIO` and `Standard` (the same as leaving `ProcessType` unset) all throttle a job's disk I/O, and only `Interactive` has no resource limits.
 Measured on an agent-heavy Mac, deleting 26,960 files (20 Chrome-clone-sized trees) from a launchd job: `Background` with `LowPriorityIO` did not finish within 4 minutes, `Standard` took 63 s, and `Interactive` took 2.3 s.
 Any throttled setting lets the Chrome clone leak outrun the 5-minute sweep.
 
-Logs are in `~/Library/Logs/diskguard/` (`diskguard.log` is the combined history).
+**Linux.**
+The jobs are systemd user timers named `diskguard-*`.
+On a server, run `loginctl enable-linger` once so that they also run while you are logged out.
+Without systemd, `diskguard install` prints a crontab line to use instead.
 
 ## Configuration
 
@@ -138,25 +188,44 @@ Unknown keys and wrong types are errors, never silently ignored.
 |---|---|---|
 | `remote`, `remote_root` | `gdrive`, `MacArchive` | archive destination |
 | `low_space_gib` | 80 | notification and `--if-below` threshold |
+| `partial_download_idle_days` | 3 | idle threshold for abandoned model downloads |
+| `worktree_disposable` | none | ignored output that is safe to lose; see below |
 | `scan_roots` | existing of `~/github`, `~/code`, `~/src`, `~/projects`, `~/dev`, `~/Developer`, `~/repos` | where repos live (two levels deep) |
 | `agent_worktree_markers` | see Safety model | path fragments that identify agent worktrees |
 | `worktree_idle_days`, `artifact_idle_days`, `derived_data_idle_days` | 3, 21, 21 | idle thresholds |
+| `uv_cache_cap_gib` | 30 | above it, also drop wheels that can be downloaded again |
 | `npm_cache_cap_gib`, `pip_cache_cap_gib`, `go_cache_cap_gib` | 8, 5, 5 | clear these caches above the cap |
 | `docker_build_cache_until`, `docker_image_until` | `168h`, `336h` | Docker prune age filters |
 | `sweeps` | all | which sweeps a bare `diskguard sweep` runs |
 
+After changing `low_space_gib`, run `diskguard install` again, because the hourly job carries the value.
+
+### Project output in worktrees
+
+An idle worktree is kept if it holds ignored files that diskguard cannot prove are generated, such as a site exported to `public/`.
+`diskguard worktrees` shows what holds back the most worktrees.
+If you know a path is generated, declare it:
+
+```toml
+worktree_disposable = ["mysite:public/data", "build"]   # "[<repo>:]<path from the worktree root>"
+```
+
+A rule covers everything beneath the path, and `*` matches within one folder name.
+It applies only to files that git ignores in agent worktrees, never to tracked or untracked work.
+Rules come only from your own config; a repository cannot declare its files disposable.
+
 Environment overrides: `DISKGUARD_REMOTE`, `DISKGUARD_REMOTE_ROOT`, `DISKGUARD_STATE`, `DISKGUARD_LOW_SPACE_GIB`.
+
+## Limits
+
+- It frees space on the volume that holds your home directory; it does not manage other disks, or system caches that need root.
+- It lists agent transcripts, model weights and VMs but does not delete them, because it cannot prove that you can get them back.
+- `du` sizes, including those of a dry run, count shared APFS or Btrfs blocks once per copy. The `free:` line of a real sweep is measured on the volume.
 
 ## Development
 
-```sh
-uv sync
-uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest -q
-```
-
-The integration tests drive the real tar, zstd, and rclone pipeline against rclone's `:local` backend.
-CI runs the same ladder on `macos-latest`.
-Changes ship through the [no-mistakes](https://github.com/kunchenguid/no-mistakes) gate: `.no-mistakes.yaml` pins its commands, and `no-mistakes-required.yml` rejects PRs not raised through it.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules for changes, and [SECURITY.md](SECURITY.md) to report a way to make diskguard delete the wrong thing.
+The tests drive real git worktrees, processes and the real tar, zstd and rclone pipeline, on macOS and Linux.
 
 ## Privacy
 

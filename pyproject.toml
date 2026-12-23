@@ -1,18 +1,19 @@
 [project]
 name = "diskguard"
-version = "0.1.0"
-description = "Free and keep free the disk of an AI-heavy development Mac: safe sweeps of agent worktrees, build artifacts and caches, plus MD5-verified archiving to Google Drive."
+dynamic = ["version"]
+description = "Keep the disk of a machine that runs AI agents free: safe sweeps of agent worktrees, build artifacts, caches and abandoned model downloads, plus MD5-verified archiving to Google Drive."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Shreejit Verma" }]
 requires-python = ">=3.12"
 dependencies = []
-keywords = ["disk-space", "macos", "cleanup", "ai-agents", "git-worktree", "rclone", "google-drive", "archive"]
+keywords = ["disk-space", "macos", "linux", "cleanup", "ai-agents", "git-worktree", "rclone", "google-drive", "archive"]
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: System :: Archiving",
     "Topic :: System :: Filesystems",
@@ -21,6 +22,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/shreejitverma/diskguard"
+Changelog = "https://github.com/shreejitverma/diskguard/releases"
 Issues = "https://github.com/shreejitverma/diskguard/issues"
 
 [project.scripts]
@@ -37,6 +39,9 @@ dev = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "diskguard.py"
 
 [tool.hatch.build.targets.wheel]
 include = ["diskguard.py"]

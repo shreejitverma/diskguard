@@ -14,12 +14,13 @@ import pytest
 
 import diskguard as dg
 
+CHECK_SCHEDULED_PROGRAM = dg.check_scheduled_program  # the env fixture replaces it
 needs_pipeline = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("tar", "zstd", "rclone")), reason="needs tar, zstd, rclone"
 )
 
 
-def test_memory_mapped_file_without_a_descriptor_counts_as_open(tmp_path: Path) -> None:
+def test_memory_mapped_file_without_a_descriptor_counts_as_open(env: Path, tmp_path: Path) -> None:
     """Inference servers mmap weights and close the file."""
     weights = tmp_path / "model.gguf"
     weights.write_bytes(b"\0" * 65536)
@@ -73,6 +74,53 @@ def test_an_unknown_tar_is_refused(tmp_path: Path) -> None:
     fake.chmod(0o755)
     with pytest.raises(RuntimeError, match="neither bsdtar nor GNU tar"):
         dg._tar_flavor(str(fake))
+
+
+@pytest.mark.skipif(dg.IS_MACOS, reason="PID namespaces are a Linux feature")
+def test_container_is_refused_unless_allowed(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every agent outside the container would look like no agent at all."""
+    monkeypatch.setattr(dg, "INITIAL_PID_NAMESPACE", "pid:[1]")
+    monkeypatch.setattr(dg, "_OPEN_FILES", None)
+    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, allow_container=False))
+    assert dg.main(["sweep", "--only", "worktrees,artifacts"]) == 1
+    assert capsys.readouterr().out.count("allow_container = true") == 2
+    assert dg.check_in_use_detection().status == "fail"
+    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, allow_container=True))
+    assert dg.main(["sweep", "--only", "worktrees,artifacts"]) == 0
+
+
+def test_install_refuses_a_program_the_scheduler_cannot_start(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An interpreter too old for diskguard dies on import and records nothing."""
+
+    def must_not_install(uninstall: bool) -> int:
+        raise AssertionError("installed a program that does not start")
+
+    monkeypatch.setattr(dg, "install_launchd", must_not_install)
+    monkeypatch.setattr(dg, "install_systemd", must_not_install)
+    monkeypatch.setattr(dg, "check_scheduled_program", CHECK_SCHEDULED_PROGRAM)
+    old = tmp_path / "old-python"
+    old.write_text("#!/bin/sh\necho 'ModuleNotFoundError: tomllib' >&2\nexit 1\n")
+    old.chmod(0o755)
+    monkeypatch.setattr(dg, "scheduled_program", lambda: [str(old)])
+    assert dg.main(["install"]) == 1
+    assert "ModuleNotFoundError: tomllib" in capsys.readouterr().err
+    source = str(Path(dg.__file__).resolve())
+    monkeypatch.setattr(dg, "scheduled_program", lambda: [sys.executable, source])
+    assert dg.check_scheduled_program() == ""
+
+
+def test_jobs_inherit_diskguard_overrides(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DISKGUARD_STATE", "/data/state $1")
+    monkeypatch.setenv("DISKGUARD_UNRELATED", "x")
+    environment = dg.scheduled_environment()
+    assert environment["DISKGUARD_STATE"] == "/data/state $1"
+    assert "DISKGUARD_UNRELATED" not in environment
+    unit = dg.systemd_units()["diskguard-daily.service"]
+    assert 'Environment="DISKGUARD_STATE=/data/state $1"' in unit.splitlines()
 
 
 def parse_unit(text: str) -> configparser.ConfigParser:

@@ -137,7 +137,7 @@ def test_doctor_reports_schedule_drift_after_a_config_change(
     # The threshold is baked into the watch job, so editing the config is not enough.
     monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, low_space_gib=120.0))
     doc = run_json(capsys, "doctor")
-    (schedule,) = [c for c in doc["checks"] if c["name"] == "schedule"]
+    (schedule,) = [c for c in doc["checks"] if c["name"] == "schedule files"]
     assert schedule["status"] == "warn"
     assert "watch" in schedule["detail"] and "daily" not in schedule["detail"]
 
@@ -350,3 +350,110 @@ def test_uv_cache_drops_downloadable_wheels_only_above_its_cap(
 def test_history_timestamps_carry_a_zone(env: Path) -> None:
     assert dt.datetime.fromisoformat(dg.now_iso()).tzinfo is not None
     assert abs(dt.datetime.fromisoformat(dg.now_iso()).timestamp() - time.time()) < 5
+
+
+# ------------------------------------------------------------ findings of the 0.2.0 safety review
+
+
+def set_last_run(name: str, days_ago: float, streak: int = 0) -> None:
+    finished = dt.datetime.now().astimezone() - dt.timedelta(days=days_ago)
+    path = dg.CFG.state_dir / "last" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {"finished": finished.isoformat(), "failures": [], "failing_runs": streak}
+    path.write_text(json.dumps(state))
+
+
+def schedule_check(doc: dict[str, Any]) -> dict[str, Any]:
+    return next(c for c in doc["checks"] if c["name"] == "schedule")
+
+
+@pytest.mark.skipif(not dg.IS_MACOS, reason="launchd")
+def test_doctor_sees_a_dead_nightly_job_behind_a_busy_chrome_job(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    healthy(monkeypatch)
+    write_schedule()
+    for name in dg.CFG.sweeps:
+        set_last_run(name, 0.1)
+    assert schedule_check(run_json(capsys, "doctor"))["status"] == "ok"
+    set_last_run("artifacts", 9)
+    check = schedule_check(run_json(capsys, "doctor", code=1))
+    assert "artifacts (last ran, 9d)" in check["detail"] and "chrome" not in check["detail"]
+
+
+@pytest.mark.skipif(not dg.IS_MACOS, reason="launchd")
+def test_doctor_sees_jobs_that_never_recorded_a_run(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    healthy(monkeypatch)
+    write_schedule()
+    assert schedule_check(run_json(capsys, "doctor"))["status"] == "ok"  # just installed
+    for plist in dg.LAUNCH_AGENTS.iterdir():
+        os.utime(plist, (OLD, OLD))
+    assert "never ran" in schedule_check(run_json(capsys, "doctor", code=1))["detail"]
+
+
+@pytest.mark.skipif(not dg.IS_MACOS, reason="launchd")
+def test_outdated_files_do_not_hide_unloaded_jobs(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    healthy(monkeypatch)
+    write_schedule()
+    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, low_space_gib=120.0))
+    monkeypatch.setattr(dg, "unloaded_jobs", lambda: ["com.diskguard.daily"])
+    found = checks(run_json(capsys, "doctor", code=1))
+    assert (found["schedule files"], found["schedule"]) == ("warn", "fail")
+
+
+def test_repeated_failure_notifies_once(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    notices: list[str] = []
+    monkeypatch.setattr(dg, "notify", lambda title, message: notices.append(message))
+    fake_sweeps(monkeypatch, caches=dg.Result("tool-caches", failures=["pnpm store: exit 226"]))
+    for expected in (0, 1, 1):
+        dg.main(["sweep", "--only", "caches"])
+        assert len(notices) == expected
+    assert "caches" in notices[0]
+
+
+def test_damaged_run_record_is_a_failure_not_a_clean_slate(env: Path) -> None:
+    set_last_run("caches", 0)
+    (dg.CFG.state_dir / "last/caches.json").write_text('{"finished": "20')
+    assert [c.name for c in dg.check_sweeps()] == ["sweep caches"]
+
+
+def test_doctor_warns_about_tools_the_scheduler_cannot_find(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = tmp_path / "shims/pnpm"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:/usr/bin:/bin")
+    monkeypatch.setattr(dg, "SCHEDULED_PATH", "/usr/bin:/bin")
+    check = dg.check_scheduled_tools()
+    assert check.status == "warn" and check.detail.endswith(": pnpm")
+
+
+@needs_pipeline
+def test_doctor_warns_when_recorded_archives_are_out_of_reach(
+    archived: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dg, "remote_configured", lambda: True)
+    assert dg.check_archives().status == "ok"
+    shutil.rmtree(dg.CFG.remote_root)
+    check = dg.check_archives()
+    assert check.status == "warn" and "cannot be reached" in check.detail
+
+
+@needs_pipeline
+def test_replacement_machine_keeps_the_old_manifest_on_the_remote(archived: Path) -> None:
+    """Same host name, new disk: the first archive must not erase the old records."""
+    (old,) = dg.read_manifest()
+    dg.CFG.manifest.unlink()
+    new = archived.parent / "new"
+    new.write_text("x")
+    for _ in range(2):  # the second mirror must not duplicate what the first kept
+        assert dg.archive_one(new, keep=True, dry_run=False, include_regenerable=False)
+    mirror = Path(dg.CFG.remote_base.removeprefix(":local:")) / "_manifest.jsonl"
+    paths = [json.loads(line)["path"] for line in mirror.read_text().splitlines()]
+    assert paths == [old.path, str(new), str(new)]

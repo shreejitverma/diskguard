@@ -105,12 +105,12 @@ When in doubt, diskguard keeps the data and says why.
   - it is unlocked, and not the working directory of any process;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
   - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
-  - HEAD is on a branch or contained in some ref, so detached commits are never orphaned.
+  - HEAD is on a branch or contained in a branch, tag or remote ref, and no rebase, merge or bisect is unfinished, so commits are never orphaned.
 
   The branch is kept; recreate the checkout with `git worktree add <path> <branch>`.
 - **treehouse** pools are delegated to `treehouse prune`, which removes only merged, clean, idle, unleased worktrees.
 - **Artifacts** (`.venv`, `node_modules`, `target`, `.next`, caches, ...) are removed only with evidence they can be rebuilt (a lockfile or manifest beside them), after 21 idle days, outside any process's working directory.
-  One that a process has open, or that a launchd job, systemd user unit or crontab line names, is always kept.
+  One that a process has open or was started from is always kept, and so is every one in a project that a launchd job, systemd unit or crontab line names.
   Dependency dirs in a git-tracked part of a repo are also kept while that repo has recent git activity.
   In an unlocked, unused agent worktree they go after 3 idle days instead, even when the worktree itself must stay.
 - **Partial downloads** are only the files Hugging Face (`*.incomplete`) and Ollama (`*-partial*`) never load, once idle for 3 days and not open.
@@ -126,8 +126,10 @@ When in doubt, diskguard keeps the data and says why.
   - `restore` extracts beside the target and renames it into place only after the MD5 matches, so a failed restore leaves nothing behind.
   - Uploads that fail only in rclone (rate limits, dropped connections) are retried with backoff.
 - **In-use checks** read every process you can see (`lsof` on macOS, `/proc` on Linux). If that fails, the sweep fails; it never assumes that nothing is in use.
+  In a container or WSL, outside processes are invisible, so sweeps refuse to run there unless you set `allow_container = true`.
   Processes of other users are invisible to an unprivileged user, so do not point `scan_roots` at folders that other accounts work in.
-- **Failures are loud.** A step that fails makes the run exit 1, shows in `diskguard status`, and turns `diskguard doctor` unhealthy when it repeats.
+- **Failures are loud.** A step that fails makes the run exit 1, shows in `diskguard status`, and when it repeats, sends a desktop notification and turns `diskguard doctor` unhealthy.
+  `doctor` also notices jobs that stopped running, one sweep at a time.
 
 ## Archiving to Google Drive
 
@@ -141,6 +143,7 @@ diskguard restore ~/github/old-project
 
 Archives land at `<remote>:<remote_root>/<host>/<path relative to ~>.<UTC stamp>.tar.zst`.
 The manifest is `~/.local/share/diskguard/manifest.jsonl`, mirrored to `<remote>:<remote_root>/<host>/_manifest.jsonl` after every archive.
+The mirror keeps records that only it has, so a replacement machine with the same host name does not erase them; copy the mirror to the local path to restore from it there.
 Archives are ordinary files, so they stay reachable from the Drive web UI without diskguard.
 
 Use your own Google OAuth client.
@@ -190,6 +193,7 @@ Unknown keys and wrong types are errors, never silently ignored.
 | `low_space_gib` | 80 | notification and `--if-below` threshold |
 | `partial_download_idle_days` | 3 | idle threshold for abandoned model downloads |
 | `worktree_disposable` | none | ignored output that is safe to lose; see below |
+| `allow_container` | false | sweep inside a container or WSL |
 | `scan_roots` | existing of `~/github`, `~/code`, `~/src`, `~/projects`, `~/dev`, `~/Developer`, `~/repos` | where repos live (two levels deep) |
 | `agent_worktree_markers` | see Safety model | path fragments that identify agent worktrees |
 | `worktree_idle_days`, `artifact_idle_days`, `derived_data_idle_days` | 3, 21, 21 | idle thresholds |
@@ -207,10 +211,12 @@ An idle worktree is kept if it holds ignored files that diskguard cannot prove a
 If you know a path is generated, declare it:
 
 ```toml
-worktree_disposable = ["mysite:public/data", "build"]   # "[<repo>:]<path from the worktree root>"
+worktree_disposable = ["~/github/mysite:public/data", "build"]   # "[<repo path>:]<path in the worktree>"
 ```
 
-A rule covers everything beneath the path, and `*` matches within one folder name.
+A rule covers everything beneath the path.
+The first folder must be spelled out; after it, `*` matches within one folder name.
+Without a repo path, the rule applies to the worktrees of every repo, so give one unless the name is always generated.
 It applies only to files that git ignores in agent worktrees, never to tracked or untracked work.
 Rules come only from your own config; a repository cannot declare its files disposable.
 
@@ -220,7 +226,7 @@ Environment overrides: `DISKGUARD_REMOTE`, `DISKGUARD_REMOTE_ROOT`, `DISKGUARD_S
 
 - It frees space on the volume that holds your home directory; it does not manage other disks, or system caches that need root.
 - It lists agent transcripts, model weights and VMs but does not delete them, because it cannot prove that you can get them back.
-- `du` sizes, including those of a dry run, count shared APFS or Btrfs blocks once per copy. The `free:` line of a real sweep is measured on the volume.
+- `du` sizes, including those of a dry run, count shared APFS or Btrfs blocks once per copy. The `free:` line of a real sweep and `history` are measured on the volume, so they include what other processes freed or wrote meanwhile.
 
 ## Development
 

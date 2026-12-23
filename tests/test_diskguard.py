@@ -255,6 +255,7 @@ def test_upload_retries_only_rclone_failures(
     counter.write_text("0\n")
     fake_rclone.write_text(
         "#!/bin/sh\n"
+        '[ "$1" = rcat ] || exit 0\n'
         f'n=$(cat "{counter}" 2>/dev/null || echo 0)\n'
         f'echo "$((n + 1))" > "{counter}"\n'
         "cat >/dev/null\n"
@@ -1043,7 +1044,7 @@ def test_artifact_sweep_survives_vanished_and_unreadable_projects(
     real_activity = dg.project_last_activity
     real_toplevel = dg.git_toplevel
 
-    def racing_find(roots: Iterable[Path]) -> Iterator[Path]:
+    def racing_find(roots: Iterable[Path], unreadable: list[str]) -> Iterator[Path]:
         for art in real_find(roots):
             if art.parent == projects["gone"]:
                 shutil.rmtree(art.parent)
@@ -1133,7 +1134,9 @@ def test_cache_sweep_continues_when_probes_time_out(monkeypatch: pytest.MonkeyPa
 
     res = dg.sweep_caches(dry_run=True)
 
-    assert res.notes == ["would run: uv cache prune"]
+    assert [n for n in res.notes if n.startswith("would run")] == ["would run: uv cache prune"]
+    assert any(n.startswith("docker is installed but not answering") for n in res.notes)
+    assert any("go env GOCACHE" in n for n in res.notes)
 
 
 def test_last_used_and_notify_tolerate_hung_subprocess(

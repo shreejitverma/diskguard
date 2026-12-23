@@ -102,6 +102,7 @@ class Config:
     scan_roots: tuple[Path, ...] = dataclasses.field(default_factory=default_scan_roots)
     agent_worktree_markers: tuple[str, ...] = DEFAULT_AGENT_WORKTREE_MARKERS
     worktree_disposable: tuple[str, ...] = ()
+    allow_container: bool = False
     sweeps: tuple[str, ...] = (
         "chrome",
         "worktrees",
@@ -143,6 +144,10 @@ def _coerce(name: str, value: object, default: object, *, from_env: bool = False
         if not isinstance(value, str) or not value.strip():
             raise ConfigError(f"{name}: expected a non-empty path string, got {value!r}")
         return Path(value).expanduser()
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise ConfigError(f"{name}: expected true or false, got {value!r}")
+        return value
     if isinstance(default, float):
         if isinstance(value, bool):
             raise ConfigError(f"{name}: expected a number, got {value!r}")
@@ -207,23 +212,28 @@ def load_config(path: Path = CONFIG_PATH, env: dict[str, str] | None = None) -> 
     return dataclasses.replace(base, **values)  # type: ignore[arg-type]
 
 
-def _parse_disposable_rule(rule: str) -> tuple[str | None, tuple[str, ...]]:
-    """Split a worktree_disposable rule, `[<repo>:]<path glob>`, into the repo name
-    (None = every repo) and its path components. The glob is anchored at the
-    worktree root; `*` never crosses a `/`; a match covers everything beneath it.
-    Rules broad enough to declare a whole worktree disposable are rejected."""
+def _parse_disposable_rule(rule: str) -> tuple[Path | None, tuple[str, ...]]:
+    """Split a worktree_disposable rule, `[<repo path>:]<path glob>`, into the repo
+    (None = every repo) and its path components. The repo is a path and not a name,
+    because two organisations can each have an `api` with different contents. The
+    glob is anchored at the worktree root, `*` never crosses a `/`, and a match
+    covers everything beneath it. The first folder must be spelled out: `.*` would
+    include .env, and `*` everything."""
     repo, sep, pattern = rule.rpartition(":")
     parts = tuple(p for p in pattern.split("/") if p)
-    if (sep and not repo) or not parts or pattern.startswith("/") or {".", ".."} & set(parts):
+    if not parts or pattern.startswith("/") or {".", ".."} & set(parts):
         raise ConfigError(
-            f"worktree_disposable: {rule!r} must be a path relative to the worktree root, "
-            'such as "public/data" or "myrepo:build"'
+            f"worktree_disposable: {rule!r} must name a path relative to the worktree root, "
+            'such as "build" or "~/github/mysite:public/data"'
         )
-    if not re.search(r"[^*?]", parts[0]):
+    if sep and not repo.startswith(("/", "~/")):
         raise ConfigError(
-            f"worktree_disposable: {rule!r} would match everything; name the first folder"
+            f"worktree_disposable: {rule!r} must give the repo as a path, "
+            f'such as "~/github/{repo or "mysite"}:{pattern}"'
         )
-    return (repo or None), parts
+    if re.search(r"[*?\[]", parts[0]):
+        raise ConfigError(f"worktree_disposable: {rule!r} must spell out its first folder")
+    return (Path(repo).expanduser() if sep else None), parts
 
 
 SWEEP_NAMES = ("chrome", "worktrees", "treehouse", "artifacts", "partials", "xcode", "caches")
@@ -342,7 +352,7 @@ def run(
     cmd: list[str],
     *,
     check: bool = True,
-    timeout: float | None = None,
+    timeout: float = 600,  # a hung git or mount must surface as a failure, not block forever
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -400,6 +410,21 @@ LSOF_ENV = {"LC_ALL": "en_US.UTF-8"}
 PROC = Path("/proc")
 
 
+INITIAL_PID_NAMESPACE = "pid:[4026531836]"  # fixed by the kernel, PROC_PID_INIT_INO
+
+
+def require_visible_processes() -> None:
+    """Raise in a container, where /proc lists only the container's processes: an
+    agent working outside it on a shared folder would look like nobody at all."""
+    if CFG.allow_container or os.readlink(PROC / "self/ns/pid") == INITIAL_PID_NAMESPACE:
+        return
+    raise RuntimeError(
+        "running in a container or WSL, where processes outside it are invisible, so files "
+        "they use would look unused; if nothing outside uses these folders, set "
+        f"allow_container = true in {CONFIG_PATH}"
+    )
+
+
 def _proc_cwds() -> set[str]:
     """Working directories from Linux's /proc, which needs no lsof. Processes of
     other users are not readable; neither are they to an unprivileged lsof."""
@@ -434,6 +459,7 @@ def process_cwds() -> set[Path]:
         r = run(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"], check=False, timeout=120, env=LSOF_ENV)
         names: Iterable[str] = _lsof_names(r.stdout)
     else:
+        require_visible_processes()
         names = _proc_cwds()
     cwds = {_resolve(Path(p)) for p in names}
     if not cwds:  # at minimum our own process has a cwd
@@ -460,6 +486,7 @@ def open_files(max_age: float = 5.0) -> tuple[str, ...]:
         if r.returncode not in (0, 1) or not paths:
             raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
     else:
+        require_visible_processes()
         paths = tuple(_proc_open_files())
         if not paths:  # at minimum our own interpreter is mapped
             raise RuntimeError(f"{PROC} lists no open files")
@@ -582,7 +609,10 @@ class Worktree:
 
 
 def list_worktrees(repo: Path) -> list[Worktree]:
-    out = run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], check=False).stdout
+    r = run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], check=False)
+    if r.returncode != 0:  # an empty answer would read as "no worktrees depend on this"
+        raise RuntimeError(f"git cannot list the worktrees of {repo}: {r.stderr.strip()[:200]}")
+    out = r.stdout
     trees: list[Worktree] = []
     cur: dict[str, str | bool] = {}
     for line in [*out.splitlines(), ""]:
@@ -654,13 +684,13 @@ def _is_disposable_dir(path: Path) -> bool:
     )
 
 
-def _declared_disposable(entry: str, repo: str) -> bool:
+def _declared_disposable(entry: str, repo: Path) -> bool:
     """True if a worktree_disposable rule covers this ignored entry."""
     parts = entry.split("/")
     for rule in CFG.worktree_disposable:
         rule_repo, globs = _parse_disposable_rule(rule)
         if (
-            rule_repo in (None, repo)
+            (rule_repo is None or _resolve(rule_repo) == _resolve(repo))
             and len(parts) >= len(globs)
             and all(fnmatch.fnmatchcase(p, g) for p, g in zip(parts, globs, strict=False))
         ):
@@ -668,7 +698,7 @@ def _declared_disposable(entry: str, repo: str) -> bool:
     return False
 
 
-def _is_disposable_ignored(root: Path, entry: str, repo: str) -> bool:
+def _is_disposable_ignored(root: Path, entry: str, repo: Path) -> bool:
     """Whether losing this gitignored entry (relative to the worktree root) loses
     nothing: it is, or lies inside, regenerable output, or the user declared it so.
     Tools such as ruff put a .gitignore inside their cache, which makes git list
@@ -706,7 +736,19 @@ def _status_entries(porcelain_z: str) -> Iterator[tuple[str, str]]:
         yield code, entry
 
 
-def worktree_blockers(path: Path, repo: str = "") -> list[str]:
+GIT_STATUS_FAILED = "git status failed"
+# State of an unfinished operation, which can hold commits that no ref names.
+GIT_OPERATIONS = (
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase or am"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("BISECT_LOG", "bisect"),
+)
+
+
+def worktree_blockers(path: Path, repo: Path) -> list[str]:
     """Why removing this worktree could lose data; empty means it is safe.
     `git worktree remove` deletes ignored files, so those count unless they are
     regenerable output (caches, virtualenvs, node_modules, ...) or declared
@@ -717,18 +759,23 @@ def worktree_blockers(path: Path, repo: str = "") -> list[str]:
         check=False,
     )
     if r.returncode != 0:
-        return [f"git status failed: {r.stderr.strip()[:200]}"]
+        return [f"{GIT_STATUS_FAILED}: {r.stderr.strip()[:200]}"]
     blockers = []
     for code, entry in _status_entries(r.stdout):
         if code != "!!":
             blockers.append(f"uncommitted: {entry}")
         elif not _is_disposable_ignored(path, entry, repo):
             blockers.append(f"ignored data: {entry}")
+    gitdir = _gitfile_gitdir(path / ".git")
+    if gitdir is not None:
+        blockers += [f"{what} in progress" for f, what in GIT_OPERATIONS if (gitdir / f).exists()]
     head = run([*git, "symbolic-ref", "-q", "HEAD"], check=False)
     if head.returncode != 0:  # detached: commits may live only in this worktree's reflog
         sha = run([*git, "rev-parse", "HEAD"], check=False).stdout.strip()
+        # Only shared refs: refs/worktree, refs/bisect and refs/rewritten go with it.
+        shared = ["refs/heads", "refs/tags", "refs/remotes"]
         refs = run(
-            [*git, "for-each-ref", "--contains", sha, "--count=1"], check=False
+            [*git, "for-each-ref", "--contains", sha, "--count=1", *shared], check=False
         ).stdout.strip()
         if not refs:
             blockers.append(f"detached HEAD {sha[:12]} not on any branch or tag")
@@ -779,27 +826,33 @@ def classify_worktree(repo: Path, wt: Worktree, cwds: set[Path], now: float) -> 
     idle = age_days(worktree_last_activity(wt.path), now)
     if wt.locked:
         return WorktreeState(repo, wt, "locked", idle)
-    wt_r = _resolve(wt.path)
-    if any(is_within(_resolve(c), wt_r) for c in cwds):
+    if in_use(wt.path, cwds):
         return WorktreeState(repo, wt, "in-use", idle)
     if idle < CFG.worktree_idle_days:
         return WorktreeState(repo, wt, "recent", idle)
-    blockers = worktree_blockers(wt.path, repo.name)
+    blockers = worktree_blockers(wt.path, repo)
     if blockers:
         return WorktreeState(repo, wt, "unsafe", idle, tuple(blockers))
     return WorktreeState(repo, wt, "removable", idle)
 
 
-def agent_worktrees(cwds: set[Path], now: float) -> Iterator[WorktreeState]:
+def agent_worktrees(cwds: set[Path], now: float, errors: list[str]) -> Iterator[WorktreeState]:
+    """Every agent worktree with its verdict. Repositories git cannot read are
+    appended to errors, so that they are never mistaken for having none."""
     for repo in iter_repos(CFG.scan_roots):
-        for wt in list_worktrees(repo):
+        try:
+            trees = list_worktrees(repo) if has_worktrees(repo) else []
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(str(exc))
+            continue
+        for wt in trees:
             if wt.path == repo or not is_agent_worktree(wt.path) or not wt.path.exists():
                 continue
             try:
                 yield classify_worktree(repo, wt, cwds, now)
             except FileNotFoundError:
                 continue
-            except OSError as exc:
+            except (OSError, subprocess.TimeoutExpired) as exc:
                 yield WorktreeState(repo, wt, "unsafe", 0.0, (f"cannot inspect: {exc}",))
 
 
@@ -809,10 +862,12 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
     so every commit stays reachable."""
     res = Result("agent-worktrees")
     touched: set[Path] = set()
-    for st in agent_worktrees(process_cwds(), time.time()):
+    for st in agent_worktrees(process_cwds(), time.time(), res.failures):
         if st.verdict != "removable":
             res.skipped += 1
-            if st.verdict == "unsafe":
+            if st.blockers and st.blockers[0].startswith(GIT_STATUS_FAILED):
+                res.fail(f"{st.tree.path}: {st.detail}")
+            elif st.verdict == "unsafe":
                 res.notes.append(f"kept {st.tree.path}: {st.detail}")
             continue
         if not dry_run:
@@ -861,9 +916,9 @@ def measure(paths: list[Path], timeout: float = 30) -> dict[Path, int | None]:
 
 
 def common_ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
-    """The ignored paths that hold back the most worktrees, as `repo:path` rules."""
+    """The ignored paths that hold back the most worktrees, as rules to declare them."""
     counts = collections.Counter(
-        f"{st.repo.name}:{b.removeprefix('ignored data: ')}"
+        f"{tilde(st.repo)}:{b.removeprefix('ignored data: ')}"
         for st in states
         for b in st.blockers
         if b.startswith("ignored data: ")
@@ -872,16 +927,19 @@ def common_ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, 
 
 
 def cmd_worktrees(args: argparse.Namespace) -> int:
+    errors: list[str] = []
     states = sorted(
-        agent_worktrees(process_cwds(), time.time()),
+        agent_worktrees(process_cwds(), time.time(), errors),
         key=lambda s: (s.verdict != "removable", -s.idle_days),
     )
     counts = collections.Counter(st.verdict for st in states)
     sizes = measure([st.tree.path for st in states]) if args.sizes else {}
+    code = 1 if errors else 0
     if args.json:
         emit_json(
             "worktrees",
             counts=counts,
+            errors=errors,
             worktrees=[
                 {
                     "repo": st.repo,
@@ -895,10 +953,12 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
                 for st in states
             ],
         )
-        return 0
+        return code
+    for error in errors:
+        print(f"error: {error}", file=sys.stderr)
     if not states:
         print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
-        return 0
+        return code
     summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
     print(f"{len(states)} agent worktrees ({summary})")
     cols = "repo\tworktree\tbranch\tverdict\tidle_days" + ("\tsize" if args.sizes else "")
@@ -923,7 +983,7 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
         "next: `diskguard sweep --only worktrees --dry-run`; removable = clean, idle "
         f">= {CFG.worktree_idle_days:g}d, unused; branches are always kept"
     )
-    return 0
+    return code
 
 
 def sweep_treehouse(dry_run: bool) -> Result:
@@ -951,26 +1011,35 @@ def sweep_treehouse(dry_run: bool) -> Result:
 WALK_THREADS = 4
 
 
-def _scan_for_regenerable(folder: str) -> tuple[list[str], list[str]]:
-    """(regenerable dirs, other dirs to look into) directly inside folder."""
+def _scan_for_regenerable(folder: str) -> tuple[list[str], list[str], bool]:
+    """(regenerable dirs, other dirs to look into, readable) for one folder."""
     found: list[str] = []
     deeper: list[str] = []
-    with contextlib.suppress(OSError), os.scandir(folder) as entries:
-        for entry in entries:
-            if entry.name in NEVER_DESCEND or not entry.is_dir(follow_symlinks=False):
-                continue
-            (found if entry.name in REGENERABLE else deeper).append(entry.path)
-    return found, deeper
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.name in NEVER_DESCEND or not entry.is_dir(follow_symlinks=False):
+                    continue
+                (found if entry.name in REGENERABLE else deeper).append(entry.path)
+    except FileNotFoundError:
+        pass  # removed while we walked
+    except OSError:
+        return found, deeper, False
+    return found, deeper, True
 
 
-def find_regenerable(roots: Iterable[Path]) -> Iterator[Path]:
+def find_regenerable(roots: Iterable[Path], unreadable: list[str] | None = None) -> Iterator[Path]:
     """Every directory with a regenerable name, breadth first, never looking inside
-    one, inside .git, or through a symlink."""
+    one, inside .git, or through a symlink. Folders that cannot be listed are
+    appended to unreadable."""
     level = [str(root) for root in roots]
     with concurrent.futures.ThreadPoolExecutor(WALK_THREADS) as pool:
         while level:
             deeper: list[str] = []
-            for found, below in pool.map(_scan_for_regenerable, level):
+            scans = pool.map(_scan_for_regenerable, level)
+            for folder, (found, below, readable) in zip(level, scans, strict=True):
+                if not readable and unreadable is not None:
+                    unreadable.append(folder)
                 yield from map(Path, found)
                 deeper += below
             level = deeper
@@ -1024,13 +1093,21 @@ def tracked_repo_activity(project: Path) -> float | None:
     return worktree_last_activity(top)
 
 
+def is_linked_worktree(folder: Path) -> bool:
+    """Whether folder is the root of a linked git worktree. A submodule also has a
+    .git file, but only a worktree's git folder points to a common one."""
+    if not (folder / ".git").is_file():
+        return False
+    gitdir = _gitfile_gitdir(folder / ".git")
+    return gitdir is not None and (gitdir / "commondir").exists()
+
+
 def enclosing_linked_worktree(path: Path) -> Path | None:
-    """The linked git worktree (its .git is a file) that contains path, if any."""
+    """The linked git worktree that contains path, if any."""
     for parent in path.parents:
-        entry = parent / ".git"
-        if entry.is_file():
+        if is_linked_worktree(parent):
             return parent
-        if entry.is_dir():
+        if (parent / ".git").is_dir():
             return None
     return None
 
@@ -1053,29 +1130,96 @@ def _in_idle_agent_worktree(art: Path, cwds: set[Path], now: float) -> bool:
     return age_days(worktree_last_activity(root), now) >= CFG.worktree_idle_days
 
 
+SYSTEM_JOB_FOLDERS = tuple(
+    map(
+        Path,
+        (
+            "/Library/LaunchAgents",
+            "/Library/LaunchDaemons",
+            "/etc/systemd/system",
+            "/etc/systemd/user",
+            "/etc/cron.d",
+        ),
+    )
+)
+
+
+def _job_text(path: Path) -> str:
+    raw = path.read_bytes()
+    if path.suffix == ".plist":
+        return json.dumps(plistlib.loads(raw), default=str, ensure_ascii=False)
+    return raw.decode(errors="replace")
+
+
 def scheduled_commands() -> str:
-    """Text of the user's launchd agents, systemd user units and crontab. A job
-    that runs hourly from a project's .venv leaves no process to find between
-    runs, so an artifact named here is in use even when nothing has it open."""
+    """Text of every launchd job, systemd unit and cron table we can read. A job that
+    runs hourly from a project's .venv leaves no process to find between runs, so
+    an artifact of a project named here is in use even when nothing has it open."""
+    own = (
+        HOME / "Library/LaunchAgents",
+        HOME / ".config/systemd/user",
+        HOME / ".local/share/systemd/user",
+    )
     texts: list[str] = []
-    for folder, pattern in (
-        (HOME / "Library/LaunchAgents", "*.plist"),
-        (HOME / ".config/systemd/user", "*.service"),
-    ):
-        for unit in folder.glob(pattern):
+    for folder in (*own, *SYSTEM_JOB_FOLDERS):
+        for path in folder.rglob("*"):
+            if not path.is_file() or path.suffix not in {".plist", ".service", ".conf", ""}:
+                continue
             try:
-                raw = unit.read_bytes()
-                texts.append(
-                    json.dumps(plistlib.loads(raw), default=str, ensure_ascii=False)
-                    if unit.suffix == ".plist"
-                    else raw.decode(errors="replace")
-                )
+                texts.append(_job_text(path))
             except (OSError, ValueError, plistlib.InvalidFileException) as exc:
-                log(f"  warning: cannot read {unit}: {exc}")
+                if folder in own:  # other accounts' jobs may be private, and that is fine
+                    log(f"  warning: cannot read {path}: {exc}")
     if have("crontab"):
         with contextlib.suppress(subprocess.TimeoutExpired):
             texts.append(run(["crontab", "-l"], check=False, timeout=30).stdout)
-    return "\n".join(texts)
+    text = "\n".join(texts)
+    for spelling in ("${HOME}/", "$HOME/", "%h/"):
+        text = text.replace(spelling, f"{HOME}/")
+    return re.sub(r"(?<![\w/.])~/", lambda _: f"{HOME}/", text)
+
+
+def process_commands() -> str:
+    """Command lines of all visible processes. A program started as
+    /x/.venv/bin/python from another folder may hold nothing under .venv open:
+    that path is a link to an interpreter elsewhere."""
+    if IS_MACOS:
+        return run(["ps", "-axww", "-o", "command="], timeout=60).stdout
+    lines = []
+    for path in PROC.glob("[0-9]*/cmdline"):
+        with contextlib.suppress(OSError):
+            lines.append(os.fsdecode(path.read_bytes().replace(b"\0", b" ")))
+    return "\n".join(lines)
+
+
+def project_roots(path: Path) -> set[Path]:
+    """path's folder and the checkouts around it, from a submodule outwards to its
+    repository or worktree. Stops there, so that a home directory under version
+    control is not taken for everyone's project."""
+    roots = {path.parent}
+    for parent in path.parents:
+        if parent in CFG.scan_roots:
+            break
+        if (parent / ".git").exists():
+            roots.add(parent)
+            if (parent / ".git").is_dir() or is_linked_worktree(parent):
+                break
+    return roots
+
+
+def names_path(text: str, path: Path) -> bool:
+    """Whether text mentions path or anything under it, but not a longer name."""
+    return any(
+        re.search(re.escape(spelling) + r"(?![\w.-])", text)
+        for spelling in {str(path), str(_resolve(path))}
+    )
+
+
+def named_by_schedule(art: Path, scheduled: str) -> bool:
+    """Whether a scheduled job names anything in art's project. The project and not
+    only art, because a job usually starts a script, or sets a working directory,
+    and reaches .venv/bin/python from there."""
+    return any(names_path(scheduled, root) for root in project_roots(art))
 
 
 def _artifact_is_stale(art: Path, cwds: set[Path], now: float) -> bool:
@@ -1106,7 +1250,8 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
     cwds = {_resolve(c) for c in process_cwds()}
     scheduled = scheduled_commands()
     now = time.time()
-    for art in find_regenerable(CFG.scan_roots):
+    unreadable: list[str] = []
+    for art in find_regenerable(CFG.scan_roots, unreadable):
         try:
             stale = _artifact_is_stale(art, cwds, now)
         except FileNotFoundError:
@@ -1120,9 +1265,9 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
             continue
         used_by = (
             "a process"
-            if open_paths_under(art)
+            if open_paths_under(art) or names_path(process_commands(), art)
             else "a scheduled job"
-            if str(art) in scheduled
+            if named_by_schedule(art, scheduled)
             else ""
         )
         if used_by:
@@ -1140,6 +1285,11 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
         res.take(art)
         if REGENERABLE[art.name]:
             res.notes.append(f"{'would remove' if dry_run else 'removed'} {art}")
+    roots = {str(root) for root in CFG.scan_roots}
+    for folder in roots.intersection(unreadable):
+        res.fail(f"cannot read scan root {folder}; on macOS a scheduled job may need disk access")
+    if inner := [f for f in unreadable if f not in roots]:
+        res.notes.append(f"{len(inner)} folders cannot be read and were not searched: {inner[0]}")
     return res
 
 
@@ -1224,8 +1374,12 @@ def sweep_xcode(dry_run: bool) -> Result:
 def cache_over_cap(path: Path | None, cap_gib: float) -> bool:
     if path is None or not path.exists():
         return False
-    size = du_bytes(path, timeout=300)
-    return size is not None and size > cap_gib * GiB
+    try:
+        r = run(["du", "-sk", str(path)], check=False, timeout=300)
+    except subprocess.TimeoutExpired:
+        return cap_gib > 0  # five minutes of files is far over any sensible cap
+    size = r.stdout.split("\t", 1)[0]
+    return size.isdigit() and int(size) * 1024 > cap_gib * GiB
 
 
 def tool_output_path(cmd: list[str]) -> Path | None:
@@ -1278,6 +1432,8 @@ def sweep_caches(dry_run: bool) -> Result:
                 ],
             ),
         ]
+    elif have("docker"):
+        res.notes.append("docker is installed but not answering; its images were not pruned")
     if have("uv"):
         # Above the cap also drop wheels that a download brings back (--ci).
         big = cache_over_cap(tool_output_path(["uv", "cache", "dir"]), CFG.uv_cache_cap_gib)
@@ -1287,7 +1443,10 @@ def sweep_caches(dry_run: bool) -> Result:
         steps.append(("npm cache", ["npm", "cache", "clean", "--force"]))
     if have("pnpm"):
         steps.append(("pnpm store", ["pnpm", "store", "prune"]))
-    if cache_over_cap(tool_output_path(["go", "env", "GOCACHE"]), CFG.go_cache_cap_gib):
+    go_cache = tool_output_path(["go", "env", "GOCACHE"])
+    if have("go") and go_cache is None:
+        res.notes.append("`go env GOCACHE` failed; the Go build cache was not checked")
+    if cache_over_cap(go_cache, CFG.go_cache_cap_gib):
         steps.append(("go build cache", ["go", "clean", "-cache"]))
     pip_dir = tool_output_path(["python3", "-m", "pip", "cache", "dir"])
     if cache_over_cap(pip_dir, CFG.pip_cache_cap_gib):
@@ -1526,9 +1685,17 @@ class SweepState:
 
 
 def last_run(name: str) -> SweepState | None:
+    """The latest recorded run, or None if there was none. A record that cannot be
+    read is itself reported as a failure instead of passing for a clean slate."""
+    path = CFG.state_dir / "last" / f"{name}.json"
     try:
-        return SweepState(**json.loads((CFG.state_dir / "last" / f"{name}.json").read_text()))
-    except (OSError, ValueError, TypeError):
+        return SweepState(**json.loads(path.read_text()))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError) as exc:
+        with contextlib.suppress(OSError):
+            when = dt.datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+            return SweepState(when.isoformat(timespec="seconds"), [f"cannot read {path}: {exc}"], 1)
         return None
 
 
@@ -1540,7 +1707,10 @@ def _save_last_run(name: str, res: Result) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         fresh = path.with_suffix(".new")
         state = SweepState(now_iso(), res.failures, streak)
-        fresh.write_text(json.dumps(dataclasses.asdict(state)))
+        with fresh.open("w") as fh:
+            fh.write(json.dumps(dataclasses.asdict(state)))
+            fh.flush()
+            os.fsync(fh.fileno())
         fresh.replace(path)
     except OSError as exc:  # a full disk must not stop the sweep that frees it
         log(f"  warning: cannot record the run of {name}: {exc}")
@@ -1625,7 +1795,10 @@ def cmd_history(args: argparse.Namespace) -> int:
         print(f"0 sweeps removed or failed anything in the last {args.days:g} days")
         return 0
     freed = sum(row["bytes"] for row in totals.values())
-    print(f"{len(runs)} runs in {args.days:g} days, {fmt(freed)} reclaimed")
+    print(
+        f"{len(runs)} runs in {args.days:g} days, about {fmt(freed)} reclaimed "
+        "(free space gained while each sweep ran)"
+    )
     print("sweep\truns\tremoved\treclaimed\tfailed_runs\tlast")
     for name, row in sorted(totals.items(), key=lambda kv: -kv[1]["bytes"]):
         print(
@@ -1661,7 +1834,14 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     if args.if_below is not None and free_bytes() >= args.if_below * GiB:
         log(f"sweep: {fmt(free_bytes())} free >= {args.if_below:g} GiB threshold; nothing to do")
         if args.json:
-            emit_json("sweep", dry_run=args.dry_run, free_bytes=free_bytes(), sweeps={})
+            free = free_bytes()
+            emit_json(
+                "sweep",
+                dry_run=args.dry_run,
+                free_bytes_before=free,
+                free_bytes=free,
+                sweeps={},
+            )
         return 0
     only = args.only.split(",") if args.only else list(CFG.sweeps)
     unknown = [o for o in only if o not in SWEEPS]
@@ -1693,6 +1873,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         )
     if not args.dry_run and not args.only and after < CFG.low_space_gib * GiB:
         notify("diskguard: low disk space", f"Only {fmt(after)} free after sweep.")
+    if not args.dry_run:
+        # Once, when a failure proves to be more than a passing one.
+        stuck = [n for n in only if (state := last_run(n)) and state.failing_runs == 2]
+        if stuck:
+            notify("diskguard: sweeps keep failing", f"{', '.join(stuck)}. Run `diskguard doctor`.")
     return 1 if any(res.failures for res in results) else 0
 
 
@@ -1747,21 +1932,39 @@ def append_manifest(rec: ArchiveRecord) -> None:
 MIRROR_BACKOFF_S = 1.0
 
 
+def _remote_manifest_lines(obj: str) -> list[str]:
+    r = run(["rclone", "cat", obj], check=False, timeout=300)
+    if r.returncode in (3, 4):  # rclone: directory not found, file not found
+        return []
+    if r.returncode != 0:
+        raise RuntimeError(f"cannot read {obj}: {r.stderr.strip()[-300:]}")
+    return [line for line in r.stdout.splitlines() if line.strip()]
+
+
 def mirror_manifest(attempts: int = 3) -> None:
-    """Copy the manifest to Drive so it survives losing this machine. Raises if
-    every attempt fails, which stops the caller from deleting the local copy."""
+    """Copy the manifest to the remote so it survives losing this machine. Lines that
+    only the remote has are kept: a replacement machine with the same host name
+    starts with an empty manifest, and must not erase the record of what the old
+    one archived. Raises if every attempt fails, which stops the caller from
+    deleting the local copy."""
+    obj = f"{CFG.remote_base}/_manifest.jsonl"
     err = ""
     for attempt in range(attempts):
-        r = run(
-            ["rclone", "copyto", str(CFG.manifest), f"{CFG.remote_base}/_manifest.jsonl"],
-            check=False,
-            timeout=300,
-        )
-        if r.returncode == 0:
-            return
-        err = r.stderr.strip()
+        try:
+            local = [line for line in CFG.manifest.read_text().splitlines() if line.strip()]
+            known = set(local)
+            merged = [line for line in _remote_manifest_lines(obj) if line not in known] + local
+            with tempfile.NamedTemporaryFile("w", suffix=".jsonl", encoding="utf-8") as fh:
+                fh.write("\n".join(merged) + "\n")
+                fh.flush()
+                r = run(["rclone", "copyto", fh.name, obj], check=False, timeout=300)
+            if r.returncode == 0:
+                return
+            err = r.stderr.strip()
+        except RuntimeError as exc:
+            err = str(exc)
         time.sleep(MIRROR_BACKOFF_S * 2**attempt)
-    raise RuntimeError(f"manifest mirror to Drive failed: {err[:300]}")
+    raise RuntimeError(f"manifest mirror to {CFG.remote} failed: {err[:300]}")
 
 
 def remote_object(path: Path, stamp: str) -> str:
@@ -2029,9 +2232,10 @@ def upload_with_retry(path: Path, obj: str, entries: list[str]) -> Pumped:
         try:
             return stream_archive(path, obj, entries)
         except PumpError as exc:
+            # obj carries this run's timestamp, so it can only be our own partial upload.
+            run(["rclone", "deletefile", obj], check=False, timeout=300)
             if not _is_retryable_upload_error(exc) or attempt == UPLOAD_ATTEMPTS:
                 raise
-            run(["rclone", "deletefile", obj], check=False, timeout=300)
             wait = UPLOAD_BACKOFF_S * 2 ** (attempt - 1)
             log(
                 f"archive: upload attempt {attempt} failed ({str(exc).splitlines()[0][:120]}); "
@@ -2351,7 +2555,10 @@ def has_file_newer_than(root: Path, cutoff: float) -> bool:
     """True if any real file under root (not .git, regenerable dirs or Finder
     metadata) was modified after cutoff. Directory mtimes are ignored because
     bulk tooling touches them without any real work happening."""
-    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+    unreadable: list[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable.append):
+        if unreadable:
+            return True  # what cannot be read cannot be called cold
         here = Path(dirpath)
         dirnames[:] = [
             d for d in dirnames if d not in NEVER_DESCEND and not is_regenerable_dir(here / d)
@@ -2362,11 +2569,14 @@ def has_file_newer_than(root: Path, cutoff: float) -> bool:
             with contextlib.suppress(OSError):
                 if os.lstat(os.path.join(dirpath, f)).st_mtime > cutoff:
                     return True
-    return False
+    return bool(unreadable)
 
 
 def has_worktrees(repo: Path) -> bool:
-    return len(list_worktrees(repo)) > 1
+    """Whether linked worktrees depend on repo's .git. Read from git's own registry
+    folder, so it also holds for a repository that git refuses to open."""
+    registry = repo / ".git/worktrees"
+    return registry.is_dir() and any(registry.iterdir())
 
 
 def cold_candidates(repo_days: float, download_days: float) -> list[tuple[Path, float, str]]:
@@ -2604,7 +2814,10 @@ def cmd_report(args: argparse.Namespace) -> int:
 def remote_configured() -> bool:
     if not have("rclone"):
         return False
-    r = run(["rclone", "listremotes"], check=False)
+    try:
+        r = run(["rclone", "listremotes"], check=False, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False
     return f"{CFG.remote}:" in r.stdout.splitlines()
 
 
@@ -2696,27 +2909,58 @@ def check_in_use_detection() -> Check:
     )
 
 
-def check_schedule() -> Check:
+MAX_SWEEP_GAP_DAYS = 2.0
+
+
+def overdue_sweeps(installed_at: float) -> list[str]:
+    """Scheduled sweeps that have not finished within MAX_SWEEP_GAP_DAYS of their
+    last run or, if they never ran, of being installed. Judged one by one: the
+    5-minute Chrome job would otherwise hide a nightly job that hangs or crashes."""
+    overdue = []
+    for name in CFG.sweeps:
+        state = last_run(name)
+        since = dt.datetime.fromisoformat(state.finished).timestamp() if state else installed_at
+        if age_days(since) > MAX_SWEEP_GAP_DAYS:
+            overdue.append(f"{name} ({'last' if state else 'never'} ran, {age_days(since):.0f}d)")
+    return overdue
+
+
+def check_schedule() -> Iterator[Check]:
     installed = installed_jobs()
     if not installed:
-        return Check("schedule", "warn", "no jobs installed", "`diskguard install`")
-    stale = stale_jobs()
+        yield Check("schedule", "warn", "no jobs installed", "`diskguard install`")
+        return
+    stale, not_loaded = stale_jobs(), unloaded_jobs()
     if stale:
         detail = f"out of date with this version or config: {', '.join(stale)}"
-        return Check("schedule", "warn", detail, "`diskguard install` rewrites them")
-    not_loaded = unloaded_jobs()
+        yield Check("schedule files", "warn", detail, "`diskguard install` rewrites them")
     if not_loaded:
-        detail = f"installed but not running: {', '.join(not_loaded)}"
-        return Check("schedule", "fail", detail, "`diskguard install`")
-    newest = max((s.finished for n in CFG.sweeps if (s := last_run(n))), default="")
-    if not newest:
-        return Check("schedule", "ok", f"{len(installed)} jobs; no sweep recorded yet")
-    idle = age_days(dt.datetime.fromisoformat(newest).timestamp())
-    if idle > 2:
-        return Check(
-            "schedule", "fail", f"last sweep finished {idle:.0f} days ago", "`diskguard install`"
+        detail = f"not loaded: {', '.join(not_loaded)}"
+        yield Check("schedule", "fail", detail, "`diskguard install`")
+        return
+    # Files from an older version predate run records, so give those until reinstall.
+    overdue = overdue_sweeps(time.time() if stale else jobs_installed_at())
+    if overdue:
+        yield Check(
+            "schedule",
+            "fail",
+            f"overdue: {', '.join(overdue)}",
+            f"run `diskguard sweep --dry-run`; errors are in {job_errors_hint()}",
         )
-    return Check("schedule", "ok", f"{len(installed)} jobs, last sweep {newest}")
+        return
+    yield Check("schedule", "ok", f"{len(installed)} jobs loaded, no sweep overdue")
+
+
+SWEEP_TOOLS = ("git", "docker", "uv", "npm", "pnpm", "go", "brew", "treehouse")
+
+
+def check_scheduled_tools() -> Check:
+    """A tool the scheduler cannot find is a cleanup step that silently never runs."""
+    hidden = [t for t in SWEEP_TOOLS if have(t) and not shutil.which(t, path=SCHEDULED_PATH)]
+    if hidden:
+        detail = f"on your PATH but not on the scheduled jobs' PATH: {', '.join(hidden)}"
+        return Check("tools", "warn", detail, f"link them into {tilde(HOME / '.local/bin')}")
+    return Check("tools", "ok", "scheduled jobs find the same tools as you")
 
 
 def check_sweeps() -> Iterator[Check]:
@@ -2741,8 +2985,20 @@ def check_archives() -> Check:
         return Check("archives", "fail", detail, fix)
     missing = [t for t in ("rclone", "zstd", "tar") if not have(t)]
     ready = not missing and remote_configured()
+    if ready and not recs:
+        return Check("archives", "ok", f"0 recorded; remote {CFG.remote!r} is configured")
     if ready:
-        return Check("archives", "ok", f"{len(recs)} recorded; `diskguard archives --verify`")
+        # Listing the folder proves the sign-in still works; a revoked token does not
+        # show in rclone's config. Only a warning, because the machine may be offline.
+        try:
+            r = run(["rclone", "lsf", "--max-depth", "1", CFG.remote_base], check=False, timeout=60)
+            error = r.stderr.strip()[-200:] if r.returncode else ""
+        except subprocess.TimeoutExpired:
+            error = "no answer within 60 s"
+        if error:
+            detail = f"{len(recs)} recorded, but {CFG.remote!r} cannot be reached: {error}"
+            return Check("archives", "warn", detail, f"`rclone config reconnect {CFG.remote}:`")
+        return Check("archives", "ok", f"{len(recs)} recorded, remote reachable")
     problem = (
         f"missing {', '.join(missing)}" if missing else f"no rclone remote named {CFG.remote!r}"
     )
@@ -2756,8 +3012,8 @@ def check_archives() -> Check:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    checks = [check_config(), check_space(), check_in_use_detection(), check_schedule()]
-    checks += [*check_sweeps(), check_archives()]
+    checks = [check_config(), check_space(), check_in_use_detection()]
+    checks += [*check_schedule(), check_scheduled_tools(), *check_sweeps(), check_archives()]
     counts = collections.Counter(c.status for c in checks)
     healthy = not counts["fail"]
     if args.json:
@@ -2791,8 +3047,9 @@ CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults 
 # scan_roots = ["~/github"]         # where your repos live (searched two levels deep)
 # agent_worktree_markers = ["/.claude/worktrees/", "/.codex/worktrees/", "/.worktrees/"]
 # Gitignored output that is safe to lose with an idle agent worktree, as
-# "[<repo>:]<path from the worktree root>". `diskguard worktrees` suggests entries.
-# worktree_disposable = ["myrepo:public/data", "build"]
+# "[<repo path>:]<path from the worktree root>". `diskguard worktrees` suggests entries.
+# worktree_disposable = ["~/github/mysite:public/data", "build"]
+# allow_container = false           # sweep in a container, where outside processes are invisible
 # sweeps = ["chrome", "worktrees", "treehouse", "artifacts", "partials", "xcode", "caches"]
 """
 
@@ -2828,9 +3085,13 @@ SCHEDULED_PATH = ":".join(
     [
         str(HOME / ".local/bin"),
         str(HOME / ".cargo/bin"),
+        str(HOME / ".bun/bin"),
+        str(HOME / ".volta/bin"),
+        str(HOME / ("Library/pnpm" if IS_MACOS else ".local/share/pnpm")),
         str(HOME / "go/bin"),
         str(HOME / ".local/share/mise/shims"),
         f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin",
+        "/run/current-system/sw/bin",
         "/nix/var/nix/profiles/default/bin",
         *(["/opt/homebrew/bin"] if IS_MACOS else ["/home/linuxbrew/.linuxbrew/bin", "/snap/bin"]),
         "/usr/local/bin",
@@ -2840,6 +3101,22 @@ SCHEDULED_PATH = ":".join(
         "/sbin",
     ]
 )
+
+
+def scheduled_environment() -> dict[str, str]:
+    """What the jobs run with. DISKGUARD_* overrides are carried over, or the jobs
+    would sweep and keep state somewhere other than where you look for it."""
+    carried = {v: os.environ[v] for v in ("DISKGUARD_CONFIG", *ENV_OVERRIDES) if os.environ.get(v)}
+    return {"PATH": SCHEDULED_PATH, "HOME": str(HOME), **carried}
+
+
+def check_scheduled_program() -> str:
+    """Start diskguard the way the scheduler will; returns the error, if any."""
+    cmd = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in scheduled_environment().items())]
+    r = run([*cmd, *scheduled_program(), "--version"], check=False, timeout=60, cwd=Path("/"))
+    if r.returncode == 0:
+        return ""
+    return (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
 
 
 def scheduled_program() -> list[str]:
@@ -2861,7 +3138,7 @@ def launchd_jobs() -> dict[str, dict[str, object]]:
     # sweep fall behind the leak. Nice 10 keeps CPU polite.
     # stdout is dropped because every line of it is already in diskguard.log.
     base = {
-        "EnvironmentVariables": {"PATH": SCHEDULED_PATH, "HOME": str(HOME)},
+        "EnvironmentVariables": scheduled_environment(),
         "ProcessType": "Interactive",
         "Nice": 10,
     }
@@ -2902,7 +3179,11 @@ def systemd_units() -> dict[str, str]:
         escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
         return '"' + escaped.replace("%", "%%").replace("$", "$$") + '"'
 
-    path = SCHEDULED_PATH.replace("%", "%%")
+    environment = "".join(
+        f"Environment={quote(f'{k}={v}').replace('$$', '$')}\n"  # $ is literal in Environment=
+        for k, v in scheduled_environment().items()
+        if k != "HOME"  # systemd sets it
+    )
     program = scheduled_program()
     jobs = {
         "daily": ("full sweep", ["sweep"], "OnCalendar=*-*-* 03:30:00\nPersistent=true"),
@@ -2917,7 +3198,7 @@ def systemd_units() -> dict[str, str]:
         command = " ".join(quote(a) for a in [*program, *args])
         units[f"diskguard-{name}.service"] = (
             f"[Unit]\nDescription=diskguard: {what}\n\n"
-            f'[Service]\nType=oneshot\nNice=10\nEnvironment="PATH={path}"\n'
+            f"[Service]\nType=oneshot\nNice=10\n{environment}"
             # stdout repeats diskguard.log; stderr goes to the journal
             f"StandardOutput=null\nExecStart={command}\n"
         )
@@ -2932,6 +3213,19 @@ def installed_jobs() -> list[str]:
     if IS_MACOS:
         return sorted(p.stem for p in LAUNCH_AGENTS.glob("com.diskguard.*.plist"))
     return sorted(p.name for p in SYSTEMD_UNITS.glob("diskguard-*.timer"))
+
+
+def jobs_installed_at() -> float:
+    folder, pattern = (
+        (LAUNCH_AGENTS, "com.diskguard.*.plist") if IS_MACOS else (SYSTEMD_UNITS, "diskguard-*")
+    )
+    return max((p.stat().st_mtime for p in folder.glob(pattern)), default=0.0)
+
+
+def job_errors_hint() -> str:
+    if IS_MACOS:
+        return f"{tilde(CFG.log_dir)}/*.err"
+    return "`journalctl --user -u diskguard-daily`"
 
 
 def stale_jobs() -> list[str]:
@@ -3019,6 +3313,13 @@ def install_systemd(uninstall: bool) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    if not args.uninstall and (error := check_scheduled_program()):
+        print(
+            f"error: diskguard does not start in a scheduled job's environment: {error}\n"
+            "help: install it with `uv tool install`, which pins a suitable Python",
+            file=sys.stderr,
+        )
+        return 1
     CFG.log_dir.mkdir(parents=True, exist_ok=True)
     code = install_launchd(args.uninstall) if IS_MACOS else install_systemd(args.uninstall)
     if code == 0 and not args.uninstall:

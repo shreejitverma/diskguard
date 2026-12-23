@@ -29,7 +29,7 @@ def ignoring_repo(env: Path, *patterns: str) -> Path:
 
 
 def test_in_use_sees_non_ascii_paths_in_the_c_locale(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """launchd jobs run without LANG, where lsof prints `B\\xc3\\xbcro`."""
     project = tmp_path / "Büro"
@@ -135,14 +135,14 @@ def test_worktree_blockers_for_ignored_entries(env: Path, ignored: str, blocked:
     (wt / ignored).parent.mkdir(parents=True, exist_ok=True)
     (wt / ignored).write_text("x")
     expected = [f"ignored data: {ignored}"] if blocked else []
-    assert dg.worktree_blockers(wt, "r") == expected
+    assert dg.worktree_blockers(wt, repo) == expected
 
 
 def test_worktree_blockers_names_both_sides_of_a_rename_once(env: Path) -> None:
     repo = ignoring_repo(env, "x")
     wt = add_worktree(repo, "w")
     git("mv", "README.md", "READ ME.md", cwd=wt)
-    assert dg.worktree_blockers(wt, "r") == ["uncommitted: READ ME.md"]
+    assert dg.worktree_blockers(wt, repo) == ["uncommitted: READ ME.md"]
 
 
 @pytest.mark.parametrize(
@@ -150,9 +150,9 @@ def test_worktree_blockers_names_both_sides_of_a_rename_once(env: Path) -> None:
     [
         ("public/data", True),
         ("public", True),
-        ("pub*/da?a", True),
-        ("r:public/data", True),
-        ("other:public/data", False),
+        ("public/da?a", True),
+        ("{repo}:public/data", True),
+        ("{repo}-other:public/data", False),
         ("public/data/deeper", False),  # narrower than what git reports as ignored
         ("data", False),  # anchored at the worktree root
     ],
@@ -164,11 +164,15 @@ def test_declared_disposable_output_unblocks_only_what_it_names(
     wt = add_worktree(repo, "w")
     (wt / "public/data").mkdir(parents=True)
     (wt / "public/data/items.json").write_text("x")
-    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, worktree_disposable=(rule,)))
-    assert (dg.worktree_blockers(wt, "r") == []) is clear
+    monkeypatch.setattr(
+        dg, "CFG", dg.dataclasses.replace(dg.CFG, worktree_disposable=(rule.format(repo=repo),))
+    )
+    assert (dg.worktree_blockers(wt, repo) == []) is clear
 
 
-@pytest.mark.parametrize("rule", ["*", "**/x", "r:*", "/abs", "../up", ":x", "r:", "/"])
+@pytest.mark.parametrize(
+    "rule", ["*", "**/x", ".*", "[a-z]*", "~/r:*", "/abs", "../up", ":x", "~/r:", "/", "api:data"]
+)
 def test_overbroad_disposable_rules_are_config_errors(tmp_path: Path, rule: str) -> None:
     cfg = tmp_path / "c.toml"
     cfg.write_text(f'worktree_disposable = ["{rule}"]\n')
@@ -313,3 +317,136 @@ def test_undecodable_file_names_do_not_break_logging(
 
 def test_old_is_older_than_every_default_threshold() -> None:
     assert dg.age_days(OLD) > max(dg.CFG.artifact_idle_days, dg.CFG.worktree_idle_days)
+
+
+# ------------------------------------------------------------ findings of the 0.2.0 safety review
+
+
+@pytest.mark.parametrize(
+    ("job", "kept"),
+    [
+        ("0 * * * * {p}/.venv/bin/python x.py", True),
+        ("0 * * * * cd ~/github/proj && .venv/bin/python x.py", True),
+        ("0 * * * * $HOME/github/proj/run.sh", True),
+        ("ExecStart=%h/github/proj/run.sh", True),
+        ("0 * * * * {p}-other/run.sh", False),
+        ("0 * * * * {p}.old/run.sh", False),
+    ],
+)
+def test_project_of_a_scheduled_job_keeps_its_install(env: Path, job: str, kept: bool) -> None:
+    """Jobs rarely spell out the absolute path of the interpreter."""
+    project = make_repo(env / "github/proj")
+    unit = env / ".config/systemd/user/job.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(job.format(p=project))
+    for art in (project / ".venv", project / "sub/node_modules"):
+        assert dg.named_by_schedule(art, dg.scheduled_commands()) is kept
+
+
+def test_a_job_naming_the_main_checkout_does_not_pin_its_worktrees(env: Path) -> None:
+    repo = make_repo(env / "github/r")
+    wt = add_worktree(repo, "w")
+    assert not dg.named_by_schedule(wt / "node_modules", f"{repo}/run.sh")
+    assert dg.named_by_schedule(repo / "node_modules", f"{repo}/run.sh")
+
+
+def test_a_home_directory_under_git_does_not_pin_every_project(env: Path) -> None:
+    (env / ".git").mkdir()
+    project = env / "github/loose"
+    project.mkdir()
+    assert not dg.named_by_schedule(project / ".venv", f"{env}/bin/backup.sh")
+
+
+def test_venv_of_a_running_program_is_kept(env: Path) -> None:
+    """.venv/bin/python links to an interpreter elsewhere, so nothing under .venv
+    need be open and the working directory can be anywhere."""
+    project = env / "github/service"
+    (project / ".venv/bin").mkdir(parents=True)
+    (project / "pyproject.toml").write_text("")
+    python = project / ".venv/bin/python"
+    python.symlink_to(sys.executable)
+    age(project)
+    with subprocess.Popen(
+        [str(python), "-c", "print('up', flush=True); import time; time.sleep(60)"],
+        cwd="/",
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
+            dg.sweep_stale_artifacts(dry_run=False)
+            assert python.exists()
+        finally:
+            proc.kill()
+    dg.sweep_stale_artifacts(dry_run=False)
+    assert not python.exists()
+
+
+def test_submodule_of_a_locked_worktree_keeps_its_install(env: Path) -> None:
+    """A submodule's .git is a file too, but the lock is on the worktree."""
+    repo, library = make_repo(env / "github/r"), make_repo(env / "lib")
+    allow = ("-c", "protocol.file.allow=always")
+    git(*allow, "submodule", "add", "-q", str(library), "sub", cwd=repo)
+    git("commit", "-qm", "sub", cwd=repo)
+    wt = add_worktree(repo, "w")
+    git(*allow, "submodule", "update", "-q", "--init", cwd=wt)
+    art = wt / "sub/node_modules"
+    assert (wt / "sub/.git").is_file()
+    assert dg.enclosing_linked_worktree(art) == wt
+    backdate_worktree(wt)
+    os.utime(wt, (OLD, OLD))
+    assert dg._in_idle_agent_worktree(art, {Path("/")}, time.time())
+    git("worktree", "lock", str(wt), cwd=repo)
+    assert not dg._in_idle_agent_worktree(art, {Path("/")}, time.time())
+
+
+@pytest.mark.parametrize("ref", ["refs/worktree/keep", "refs/bisect/bad"])
+def test_commit_named_only_by_a_private_ref_blocks_removal(env: Path, ref: str) -> None:
+    """Git deletes per-worktree refs together with the worktree."""
+    repo = make_repo(env / "github/r")
+    wt = add_worktree(repo, "w")
+    git("checkout", "-q", "--detach", cwd=wt)
+    git("commit", "-q", "--allow-empty", "-m", "only here", cwd=wt)
+    git("update-ref", ref, "HEAD", cwd=wt)
+    assert "detached HEAD" in dg.worktree_blockers(wt, repo)[0]
+    git("branch", "saved", cwd=wt)
+    assert dg.worktree_blockers(wt, repo) == []
+
+
+def test_unfinished_rebase_blocks_removal(env: Path) -> None:
+    repo = make_repo(env / "github/r")
+    wt = add_worktree(repo, "w")
+    git("commit", "-q", "--allow-empty", "-m", "a", cwd=wt)
+    git("-c", "sequence.editor=echo break >", "rebase", "-q", "-i", "HEAD~1", cwd=wt)
+    assert "rebase in progress" in dg.worktree_blockers(wt, repo)
+
+
+def test_repository_git_cannot_read_is_a_failure_not_zero_worktrees(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github/r")
+    add_worktree(repo, "w")
+    with (repo / ".git/config").open("a") as fh:
+        fh.write("[broken\n")
+    assert dg.main(["sweep", "--only", "worktrees"]) == 1
+    assert "git cannot list the worktrees" in capsys.readouterr().out
+    assert dg.main(["worktrees"]) == 1
+    assert dg.has_worktrees(repo)
+    problems = dg.scan_tree(repo, include_regenerable=False).problems
+    assert any("linked worktrees" in p for p in problems)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_unreadable_scan_root_fails_and_inner_folder_is_noted(env: Path) -> None:
+    root = env / "github"
+    inner = root / "private"
+    inner.mkdir()
+    inner.chmod(0)
+    try:
+        res = dg.sweep_stale_artifacts(dry_run=True)
+        assert res.failures == [] and "1 folders cannot be read" in res.notes[0]
+        root.chmod(0)
+        assert "cannot read scan root" in dg.sweep_stale_artifacts(dry_run=True).failures[0]
+    finally:
+        root.chmod(0o755)
+        inner.chmod(0o755)

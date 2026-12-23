@@ -34,6 +34,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             state_dir=tmp_path / "state",
             log_dir=tmp_path / "logs",
             scan_roots=(home / "github",),
+            allow_container=True,
         ),
     )
     monkeypatch.setattr(dg, "CONFIG_ERROR", None)
@@ -43,6 +44,8 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
     monkeypatch.setattr(dg, "MIRROR_BACKOFF_S", 0.0)
     monkeypatch.setattr(dg, "LAUNCH_AGENTS", home / "Library/LaunchAgents")
+    monkeypatch.setattr(dg, "SYSTEM_JOB_FOLDERS", ())
+    monkeypatch.setattr(dg, "check_scheduled_program", lambda: "")
     monkeypatch.setattr(dg, "SYSTEMD_UNITS", home / ".config/systemd/user")
     for var in ("HF_HOME", "HF_HUB_CACHE", "OLLAMA_MODELS"):
         monkeypatch.delenv(var, raising=False)

@@ -65,6 +65,71 @@ def test_open_files_include_working_directories(env: Path, tmp_path: Path) -> No
 
 def test_lsof_escapes_are_decoded() -> None:
     assert dg._lsof_names("p1\nn/a/B\\xc3\\xbcro\nn/b\nnpipe\n") == ("/a/Büro", "/b")
+    # As lsof on macOS prints folders named back\\slash and lit\\x41.
+    assert dg._lsof_names("n/back\\\\slash\nn/lit\\\\x41\n") == ("/back\\slash", "/lit\\x41")
+
+
+ODD_NAMES = [
+    "back\\slash",
+    "lit\\x41",
+    "caret^A",
+    "tab\tx",
+    "nl\nx",
+    "cr\rx",
+    "esc\x01x",
+    "zwj\u200dx",
+]
+
+
+@pytest.mark.parametrize("name", [*ODD_NAMES, "new\U0001fae9x"])
+@pytest.mark.parametrize("evidence", ["cwd", "command"])
+def test_program_in_a_folder_with_an_odd_name_keeps_its_install(
+    env: Path, name: str, evidence: str
+) -> None:
+    """lsof and ps each escape such names in their own way, some beyond recognition."""
+    install = idle_install(env / "github" / name)
+    by_name = evidence == "command"
+    argv = [str(install.parent / "server.js")] if by_name else []
+    with running(sys.executable, "-c", SERVER, *argv, cwd="/" if by_name else install.parent):
+        assert dg.sweep_stale_artifacts(dry_run=False).removed == 0
+    assert install.exists()
+
+
+@pytest.mark.parametrize("name", ["back\\slash", "lit\\x41", "caret^A", "Büro"])
+def test_idle_install_in_a_folder_with_a_clear_name_goes(env: Path, name: str) -> None:
+    install = idle_install(env / "github" / name)
+    assert dg.sweep_stale_artifacts(dry_run=False).targets == [install]
+
+
+def test_folder_that_no_listing_shows_reliably_is_kept_with_the_reason(env: Path) -> None:
+    install = idle_install(env / "github/nl\nx")
+    res = dg.sweep_stale_artifacts(dry_run=False)
+    assert install.exists()
+    assert any("cannot be told apart in the list of open files" in n for n in res.notes)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 13), reason="mmap(trackfd=False) needs Python 3.13")
+@pytest.mark.parametrize("name", ["plain", "back\\slash", "cr\rx", "nl\nx"])
+def test_library_that_is_only_mapped_keeps_its_install(env: Path, name: str) -> None:
+    install = idle_install(env / "github" / name)
+    library = install / "x.so"
+    library.write_bytes(b"\0" * 65536)
+    age(install.parent)
+    code = (
+        "import mmap, os, sys, time\n"
+        "fd = os.open('x.so', os.O_RDONLY)\n"
+        "m = mmap.mmap(fd, 0, prot=mmap.PROT_READ, trackfd=False)\n"
+        "os.close(fd); os.chdir('/'); m[0]; print('up', flush=True); time.sleep(60)\n"
+    )
+    with running(sys.executable, "-c", code, cwd=install):
+        assert dg.sweep_stale_artifacts(dry_run=False).removed == 0
+
+
+def test_screenshot_with_a_narrow_space_in_its_name_can_be_archived(env: Path) -> None:
+    """macOS puts U+202F before PM in the name of every screenshot."""
+    shot = env / "Screenshot 2026-01-02 at 3.04.05\u202fPM.png"
+    shot.write_bytes(b"x")
+    assert dg.archive_one(shot, keep=False, dry_run=True, include_regenerable=False)
 
 
 def test_artifact_open_in_a_process_is_kept(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:

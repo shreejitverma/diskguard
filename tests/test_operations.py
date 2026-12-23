@@ -182,6 +182,21 @@ def test_history_totals_runs_and_leaves_out_idle_ones(
     assert run_json(capsys, "history", "--days", "0")["runs"] == []
 
 
+@pytest.mark.parametrize("days", ["999999", "1e300"])
+def test_history_of_any_number_of_days_is_everything(
+    env: Path, capsys: pytest.CaptureFixture[str], days: str
+) -> None:
+    dg.record_history(["chrome"], [dg.Result("chrome", removed=1)], 0, 0)
+    assert len(run_json(capsys, "history", "--days", days)["runs"]) == 1
+    assert dg.main(["history", "--days", days]) == 0
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_absurd_timeout_ends_in_a_message(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (env / ".npm").mkdir()
+    assert run_json(capsys, "report", "--timeout", "1e300", code=1)["errors"]
+
+
 def healthy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dg, "remote_configured", lambda: True)
     monkeypatch.setattr(dg, "unloaded_jobs", lambda: [])

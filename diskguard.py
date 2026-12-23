@@ -396,14 +396,22 @@ def have(tool: str) -> bool:
 def on_disk(path: Path) -> Path:
     """path as the kernel, and so lsof, spells it: without links and, on macOS, with
     the letter case and accents stored on disk, where ~/projects may be ~/Projects.
-    Raises OSError if that cannot be told, because a guess would look unused."""
+    Raises OSError if that cannot be told, because a guess would look unused. So does
+    a name that the listings of open files print like another one: lsof shows both a
+    control character and a typed caret as ^A, and /proc a line break as \\012."""
     if sys.platform != "darwin":
-        return Path(os.path.realpath(path, strict=True))
-    fd = os.open(path, os.O_EVTONLY | os.O_NONBLOCK)
-    try:
-        return Path(os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")))
-    finally:
-        os.close(fd)
+        real = os.path.realpath(path, strict=True)
+        ambiguous = "\n" in real
+    else:
+        fd = os.open(path, os.O_EVTONLY | os.O_NONBLOCK)
+        try:
+            real = os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+        finally:
+            os.close(fd)
+        ambiguous = any(c < " " for c in real)
+    if ambiguous:
+        raise OSError(f"{real!r} cannot be told apart in the list of open files")
+    return Path(real)
 
 
 def _resolve(path: Path) -> Path:
@@ -434,10 +442,15 @@ def _from_hex_escapes(escapes: str) -> str:
 
 
 def _lsof_names(stdout: str) -> tuple[str, ...]:
-    """Absolute paths in `lsof -Fn` output, with lsof's \\xNN escapes decoded."""
+    """Absolute paths in `lsof -Fn` output, with its \\\\ and \\xNN escapes decoded.
+    The others stand for control characters, which on_disk() refuses."""
+
+    def decode(m: re.Match[str]) -> str:
+        return _from_hex_escapes(m["hex"]) if m["hex"] else "\\"
+
     return tuple(
-        re.sub(r"(?:\\x[0-9a-f]{2})+", lambda m: _from_hex_escapes(m[0]), line[1:])
-        for line in stdout.splitlines()
+        re.sub(r"\\\\|(?P<hex>(?:\\x[0-9a-f]{2})+)", decode, line[1:])
+        for line in stdout.split("\n")
         if line.startswith("n/")
     )
 
@@ -486,7 +499,7 @@ def _proc_open_files() -> set[str]:
                 with contextlib.suppress(OSError):
                     found.add(os.readlink(fd.path))
         with contextlib.suppress(OSError):
-            for line in (pid / "maps").read_bytes().splitlines():
+            for line in (pid / "maps").read_bytes().split(b"\n"):
                 fields = line.split(maxsplit=5)
                 if len(fields) == 6:
                     found.add(os.fsdecode(fields[5]))
@@ -1406,19 +1419,30 @@ def names_path(text: str, path: Path, *, from_home: bool = False) -> bool:
     return any(re.search(spelling + r"(?![\w.-])", folded) for spelling in spellings)
 
 
+def _garbled_by_ps(path: Path) -> bool:
+    """Whether macOS ps may not print path as it is. It mangles what the system
+    counts as unprintable, which includes emoji newer than its own tables."""
+    return IS_MACOS and any(not c.isprintable() or c > "\uffff" for c in str(path))
+
+
 def used_by(roots: set[Path], cwds: set[Path], scheduled: str) -> str:
     """Who uses one of these folders: "a process", "a scheduled job" or, if nobody,
     "". A process does if it works in the folder, has a file in it open or names it
     on its command line, which is read afresh on every call. Both sweeps decide by
     this, for the whole checkout: a program usually starts as a script or in a
     working directory, and reaches .venv or node_modules from there. Raises OSError
-    if a folder cannot be located on disk."""
+    if that cannot be told for a folder."""
     if any(in_use(root, cwds) for root in roots):
         return "a process"
     if any(names_path(scheduled, root, from_home=True) for root in roots):
         return "a scheduled job"
     commands = process_commands()
-    return "a process" if any(names_path(commands, root) for root in roots) else ""
+    if any(names_path(commands, root) for root in roots):
+        return "a process"
+    for root in roots:
+        if _garbled_by_ps(root) or _garbled_by_ps(_resolve(root)):
+            raise OSError(f"{str(root)!r} cannot be recognised in the list of processes")
+    return ""
 
 
 def _artifact_is_stale(art: Path, now: float) -> bool:
@@ -1957,8 +1981,8 @@ def record_history(names: list[str], results: list[Result], before: int, after: 
         log(f"  warning: cannot record history: {exc}")
 
 
-def read_history(since: dt.datetime) -> list[dict[str, Any]]:
-    """Recorded runs since a time, oldest first. History is a convenience, so a
+def read_history(days: float) -> list[dict[str, Any]]:
+    """Recorded runs of the last days, oldest first. History is a convenience, so a
     line torn by a crash is skipped rather than fatal."""
     runs = []
     path = history_path()
@@ -1967,13 +1991,14 @@ def read_history(since: dt.datetime) -> list[dict[str, Any]]:
             for line in file.read_text().splitlines():
                 with contextlib.suppress(ValueError, KeyError, TypeError):
                     entry = json.loads(line)
-                    if dt.datetime.fromisoformat(entry["finished"]) >= since:
+                    finished = dt.datetime.fromisoformat(entry["finished"])
+                    if age_days(finished.timestamp()) <= days:
                         runs.append(entry)
     return runs
 
 
 def cmd_history(args: argparse.Namespace) -> int:
-    runs = read_history(dt.datetime.now().astimezone() - dt.timedelta(days=args.days))
+    runs = read_history(args.days)
     totals: dict[str, dict[str, Any]] = {}
     for entry in runs:
         for name, sweep in entry["sweeps"].items():
@@ -3647,7 +3672,13 @@ def main(argv: list[str] | None = None) -> int:
     except BrokenPipeError:  # `diskguard report | head`
         sys.stdout = open(os.devnull, "w")  # noqa: SIM115 - the interpreter flushes it at exit
         return 0
-    except (ManifestError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+    except (
+        ManifestError,
+        RuntimeError,
+        OSError,
+        OverflowError,
+        subprocess.SubprocessError,
+    ) as exc:
         if _JSON_MODE:
             emit_json(args.cmd, errors=[str(exc)])
         print(f"error: {exc}", file=sys.stderr)

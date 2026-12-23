@@ -135,7 +135,7 @@ When in doubt, diskguard keeps the data and says why.
   - Uploads that fail only in rclone (rate limits, dropped connections) are retried with backoff.
 - **In-use checks** read every process you can see (`lsof` on macOS, `/proc` on Linux). If that fails, the sweep fails; it never assumes that nothing is in use.
   On macOS, paths are compared as they are stored on disk and job and command texts in any letter case, so `~/projects` in your config protects what runs in `~/Projects`.
-  A folder that cannot be located on disk is kept.
+  A folder that cannot be located on disk, or whose name the process list does not print reliably (control characters, and on macOS some emoji), is kept.
   In a container or WSL, outside processes are invisible, so every sweep, dry runs included, refuses to run there unless you set `allow_container = true`.
   Processes of other users are invisible to an unprivileged user, so do not point `scan_roots` at folders that other accounts work in.
 - **Failures are loud.** A step that fails makes the run exit 1, shows in `diskguard status`, and when it repeats, sends a desktop notification and turns `diskguard doctor` unhealthy.

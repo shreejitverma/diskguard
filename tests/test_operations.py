@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 import diskguard as dg
-from conftest import OLD, add_worktree, age, backdate_worktree, make_repo
+from conftest import OLD, add_worktree, age, backdate_worktree, fake_tool, git, make_repo
 
 needs_pipeline = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("tar", "zstd", "rclone")), reason="needs tar, zstd, rclone"
@@ -157,6 +157,87 @@ def test_worktrees_json_lists_every_blocker(env: Path, capsys: pytest.CaptureFix
 
     assert dg.main(["worktrees"]) == 0
     assert "worktree_disposable = [" in capsys.readouterr().out
+
+
+def test_worktrees_outside_the_agent_folders_are_listed_and_never_swept(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One session kept 85 worktrees, 146 GiB, beside the repo, and nothing showed them."""
+    repo = make_repo(env / "github/r")
+    backdate_worktree(add_worktree(repo, "agent"))
+    beside = [env / "github/r-wt" / n for n in ("a", "b")]
+    single = env / "github/r-fix"
+    pool = env / ".treehouse/r/1"
+    gone = env / "github/r-wt/gone"
+    for wt in (*beside, single, pool, gone):
+        git("worktree", "add", "-q", "--detach", str(wt), cwd=repo)
+        backdate_worktree(wt)
+    shutil.rmtree(gone)
+    (beside[0] / "big").write_bytes(b"x" * 300_000)
+
+    doc = run_json(capsys, "worktrees", "--sizes")
+    assert [w["path"] for w in doc["worktrees"]] == [str(repo / ".claude/worktrees/agent")]
+    others = {o["folder"]: o for o in doc["other_worktrees"]}
+    assert set(others) == {str(env / "github/r-wt"), str(env / "github")}
+    assert others[str(env / "github/r-wt")]["paths"] == [str(p) for p in beside]
+    assert others[str(env / "github/r-wt")]["bytes"] >= 300_000
+    # Its folder also holds the repo itself, which must not count.
+    assert others[str(env / "github")]["paths"] == [str(single)]
+
+    assert dg.main(["worktrees"]) == 0
+    out = capsys.readouterr().out
+    assert "3 other worktrees" in out
+    marker = f"{env / 'github/r-wt'}/"
+    assert f'"{marker}"' in out
+    assert f'"{env / "github"}/"' not in out  # it would claim every worktree there
+
+    report = run_json(capsys, "report", "--category", "ai", "--min-mib", "0")
+    rows = {r["path"]: r for r in report["locations"] if r["label"].startswith("worktrees of")}
+    assert set(rows) == {
+        str(env / "github/r-wt"),
+        str(env / "github"),
+        str(repo / ".claude/worktrees"),
+    }
+    assert rows[str(env / "github/r-wt")]["bytes"] >= 300_000
+
+    assert dg.main(["sweep", "--only", "worktrees"]) == 0
+    assert not (repo / ".claude/worktrees/agent").exists()
+    assert all(wt.exists() for wt in (*beside, single, pool))
+
+
+def test_a_worktree_that_cannot_be_sized_is_counted_not_taken_as_empty(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One slow worktree must neither hide the size of its folder nor pass for 0 bytes."""
+    repo = make_repo(env / "github/r")
+    for name in ("a", "slow"):
+        git("worktree", "add", "-q", "--detach", str(env / "github/r-wt" / name), cwd=repo)
+    real = dg._du_measure
+
+    def measure(path: Path, timeout: float = 120) -> tuple[int | None, str]:
+        return (None, ">1s to size") if path.name == "slow" else real(path, timeout)
+
+    monkeypatch.setattr(dg, "_du_measure", measure)
+    (other,) = run_json(capsys, "worktrees", "--sizes")["other_worktrees"]
+    assert other["bytes"] > 0 and other["unsized"] == 1
+    assert dg.main(["worktrees", "--sizes"]) == 0
+    assert "(1 not sized)" in capsys.readouterr().out
+
+    # A partial size may be under the floor only because of what it lacks.
+    (row,) = run_json(capsys, "report", "--category", "ai", "--min-mib", "999")["locations"]
+    assert row["bytes"] > 0 and row["unmeasured"] == "1 of 2: >1s to size"
+    assert dg.main(["report", "--category", "ai", "--min-mib", "0"]) == 0
+    assert "(1 of 2: >1s to size)" in capsys.readouterr().out
+
+
+def test_report_fails_when_a_repo_cannot_list_its_worktrees(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github/r")
+    add_worktree(repo, "w")
+    (repo / ".git/HEAD").write_text("broken")
+    assert run_json(capsys, "report", code=1)["errors"]
+    run_json(capsys, "report", "--category", "vm")  # looks at no repo
 
 
 # ------------------------------------------------------------ history and doctor
@@ -419,7 +500,10 @@ def test_restore_refuses_when_the_disk_cannot_hold_it(
 
 @needs_pipeline
 def test_archives_verify_finds_missing_and_altered_objects(
-    archived: Path, capsys: pytest.CaptureFixture[str]
+    archived: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert run_json(capsys, "archives", "--verify")["problems"] == []
     (rec,) = dg.read_manifest()
@@ -430,7 +514,10 @@ def test_archives_verify_finds_missing_and_altered_objects(
     remote.unlink()
     assert dg.main(["archives", "--verify"]) == 1
     assert "PROBLEM\tmissing" in capsys.readouterr().out
-    shutil.rmtree(dg.CFG.remote_root)
+    shutil.rmtree(dg.CFG.remote_root)  # the whole folder gone is each archive missing
+    assert run_json(capsys, "archives", "--verify", code=1)["problems"]
+    fake_tool(tmp_path / "offline", "rclone", "echo 'no route' >&2; exit 1")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'offline'}{os.pathsep}{os.environ['PATH']}")
     assert dg.main(["archives", "--verify"]) == 1  # unreachable is not "0 problems"
     assert "could not verify" in capsys.readouterr().err
 
@@ -533,15 +620,77 @@ def test_doctor_warns_about_tools_the_scheduler_cannot_find(
     assert check.status == "warn" and check.detail.endswith(": pnpm")
 
 
+def rename_host(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setattr(dg.socket, "gethostname", lambda: name)
+
+
 @needs_pipeline
-def test_doctor_warns_when_recorded_archives_are_out_of_reach(
-    archived: Path, monkeypatch: pytest.MonkeyPatch
+def test_doctor_tells_a_missing_archive_folder_from_an_unreachable_remote(
+    archived: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(dg, "remote_configured", lambda: True)
     assert dg.check_archives().status == "ok"
+
     shutil.rmtree(dg.CFG.remote_root)
-    check = dg.check_archives()
-    assert check.status == "warn" and "cannot be reached" in check.detail
+    missing = dg.check_archives()
+    assert missing.status == "fail" and "does not exist" in missing.detail
+    assert "reconnect" not in missing.fix
+    assert dg.main(["archives", "--verify"]) == 1
+
+    fake_tool(tmp_path / "signed-out", "rclone", "echo 'token expired' >&2; exit 1")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'signed-out'}{os.pathsep}{os.environ['PATH']}")
+    unreachable = dg.check_archives()
+    assert unreachable.status == "warn" and "cannot be reached: token expired" in unreachable.detail
+    assert "rclone config reconnect" in unreachable.fix
+
+
+@needs_pipeline
+def test_archives_stay_in_one_folder_when_the_machine_is_renamed(
+    archived: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """macOS renames itself after the network it joins when no HostName is set."""
+    monkeypatch.setattr(dg, "remote_configured", lambda: True)
+    folder = dg.CFG.remote_base
+    rename_host(monkeypatch, "renamed.local")
+
+    assert dg.check_archives().status == "ok"
+    assert run_json(capsys, "status")["archives"]["location"] == folder
+    new = archived.parent / "new"
+    new.write_text("x")
+    assert dg.archive_one(new, keep=True, dry_run=False, include_regenerable=False)
+    assert {r.remote.startswith(f"{folder}/") for r in dg.read_manifest()} == {True}
+    assert len(list(Path(dg.CFG.remote_root).iterdir())) == 1
+    assert dg.main(["archives", "--verify"]) == 0
+
+
+@needs_pipeline
+def test_rename_during_the_first_upload_leaves_a_verifiable_record(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rename_host(monkeypatch, "before")
+    upload = dg.upload_with_retry
+
+    def rename_while_uploading(*args: Any) -> dg.Pumped:
+        rename_host(monkeypatch, "after")
+        return upload(*args)
+
+    monkeypatch.setattr(dg, "upload_with_retry", rename_while_uploading)
+    src = env / "file"
+    src.write_text("x")
+    assert dg.archive_one(src, keep=True, dry_run=False, include_regenerable=False)
+    assert [p.name for p in Path(dg.CFG.remote_root).iterdir()] == ["before"]
+    assert dg.main(["archives", "--verify"]) == 0
+
+
+def test_damaged_manifest_is_reported_with_the_folder_of_its_intact_records(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rename_host(monkeypatch, "renamed")
+    dg.CFG.state_dir.mkdir()
+    dg.CFG.manifest.write_text('{"host": "first"}\n{"host": "Mac"}\n[]\n{"host": \n')
+    assert dg.CFG.host == "Mac"
+    with pytest.raises(dg.ManifestError, match=r"/Mac/_manifest\.jsonl"):
+        dg.read_manifest()
 
 
 @needs_pipeline

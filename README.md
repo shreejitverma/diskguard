@@ -56,7 +56,7 @@ Look (read-only):
 ```sh
 diskguard status                   # free space, schedule, archives, failing sweeps; the default
 diskguard report [--category ai|dev-cache|vm|user]   # where the space is, and how to reclaim it
-diskguard worktrees [--sizes]      # every AI-agent worktree, and what keeps it from being removed
+diskguard worktrees [--sizes]      # every git worktree, and what keeps an agent's from being removed
 diskguard models [--idle-days N]   # local model weights by size and last use
 diskguard candidates               # repos idle >= 90 days, downloads unused >= 60 days
 diskguard archives [--verify]      # what is archived; --verify checks every MD5 on the remote
@@ -104,7 +104,7 @@ Nothing is deleted unless it is reproducible or verified elsewhere.
 When in doubt, diskguard keeps the data and says why.
 
 - **Agent worktrees** are removed only when all of these hold:
-  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so hand-made worktrees are never touched;
+  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so hand-made worktrees are never touched, only listed by `diskguard worktrees` and sized by `diskguard report`;
   - it is unlocked, no process works in it, has a file in it open or names it on its command line, and no launchd job, systemd unit or cron table names it;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
   - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
@@ -155,6 +155,7 @@ diskguard restore ~/github/old-project
 
 Archives land at `<remote>:<remote_root>/<host>/<path relative to ~>.<UTC stamp>.tar.zst`.
 The manifest is `~/.local/share/diskguard/manifest.jsonl`, mirrored to `<remote>:<remote_root>/<host>/_manifest.jsonl` after every archive.
+`<host>` is the name the machine had when it first archived something: later archives follow the newest record in the manifest, because macOS can rename itself on another network.
 The mirror keeps records that only it has, so a replacement machine with the same host name does not erase them; copy the mirror to the local path to restore from it there.
 Archives are ordinary files, so they stay reachable from the Drive web UI without diskguard.
 
@@ -214,6 +215,12 @@ Unknown keys, wrong types and relative paths are errors, never silently ignored,
 | `sweeps` | all | which sweeps a bare `diskguard sweep` runs |
 
 After changing `low_space_gib`, run `diskguard install` again, because the hourly job carries the value.
+
+### Worktrees in other folders
+
+If your agents keep worktrees somewhere else, such as `~/github/mysite-wt/`, `diskguard worktrees` lists the folder but no sweep touches it.
+To have it swept by the same rules, add it to `agent_worktree_markers`, a list of text to find in the worktree's path.
+Setting the key replaces the default list, so start from the line that `diskguard config --init` writes.
 
 ### Project output in worktrees
 

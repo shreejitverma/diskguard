@@ -1118,7 +1118,7 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
 
 def _du_measure(path: Path, timeout: float = 120) -> tuple[int | None, str]:
     """Apparent allocated size via du (fast, C), plus a reason label on failure."""
-    if path.is_dir() and not os.access(path, os.R_OK | os.X_OK):
+    if os.path.isdir(path) and not os.access(path, os.R_OK | os.X_OK):
         return None, "permission denied"  # GNU du would print the size of the bare folder
     try:
         r = run(["du", "-sk", str(path)], check=False, timeout=timeout)
@@ -2340,9 +2340,14 @@ def mirror_manifest(attempts: int = 3) -> None:
     raise RuntimeError(f"manifest mirror to {CFG.remote} failed: {err[:300]}")
 
 
-def remote_object(path: Path, stamp: str) -> str:
+def _remote_name(path: Path) -> str:
+    """Where path goes below the host folder, without the stamp and suffix."""
     rel = path.relative_to(HOME) if is_within(path, HOME) else Path("_root") / path.relative_to("/")
-    return f"{CFG.remote_base}/{rel.as_posix()}.{stamp}.tar.zst"
+    return rel.as_posix()
+
+
+def remote_object(path: Path, stamp: str) -> str:
+    return f"{CFG.remote_base}/{_remote_name(path)}.{stamp}.tar.zst"
 
 
 def remote_md5(obj: str) -> tuple[str, int]:
@@ -2822,19 +2827,32 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
 def archive_folder(rec: ArchiveRecord) -> str:
     """The host folder on the remote that holds rec. The config may name another remote
-    or remote_root by now; that is only where new archives go."""
-    base, sep, _ = rec.remote.partition(f"/{rec.host}/")
-    return base + sep.rstrip("/")
+    or remote_root by now; that is only where new archives go. Other folders can have the
+    host's name too, so what follows must be the archived path, best below this home."""
+    parts = rec.remote.removesuffix(f".{rec.created}.tar.zst").split("/")
+    splits = [
+        ("/".join(parts[:i]), "/".join(parts[i:]))
+        for i in range(1, len(parts))
+        if parts[i - 1] == rec.host
+    ]
+    if not splits:  # recorded under another host name than the one it was uploaded to
+        return rec.remote.rpartition("/")[0] or rec.remote
+    own = _remote_name(Path(rec.path))
+    return max(splits, key=lambda s: (s[1] == own, rec.path.endswith(f"/{s[1]}")))[0]
+
+
+def archives_by_folder(recs: list[ArchiveRecord]) -> dict[str, list[ArchiveRecord]]:
+    folders: dict[str, list[ArchiveRecord]] = {}
+    for rec in recs:
+        folders.setdefault(archive_folder(rec), []).append(rec)
+    return folders
 
 
 def verify_archives(recs: list[ArchiveRecord]) -> list[tuple[ArchiveRecord, str]]:
     """Compare every record with what the remote holds now, using its server-side
     checksums (one listing per host folder, no downloads). Returns the problems."""
-    by_base: dict[str, list[ArchiveRecord]] = {}
-    for rec in recs:
-        by_base.setdefault(archive_folder(rec), []).append(rec)
     problems = []
-    for base, group in by_base.items():
+    for base, group in archives_by_folder(recs).items():
         r = run(
             ["rclone", "lsjson", "-R", "--files-only", "--hash", "--hash-type", "md5", base],
             check=False,
@@ -2878,9 +2896,9 @@ def cmd_archives(args: argparse.Namespace) -> int:
     if not recs:
         print("0 archives recorded")
         return 0
-    folders = ", ".join(sorted({archive_folder(r) for r in recs}))
     print(
-        f"{len(recs)} archives, {fmt(sum(r.bytes for r in recs))} on {folders} "
+        f"{len(recs)} archives, {fmt(sum(r.bytes for r in recs))} "
+        f"on {', '.join(archives_by_folder(recs))} "
         f"(from {fmt(sum(r.source_bytes for r in recs))} local)"
     )
     if problems is not None:
@@ -3262,6 +3280,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     recs = read_manifest()
     archived = sum(r.bytes for r in recs)
     location = archive_folder(recs[-1]) if recs else CFG.remote_base
+    locations = list(archives_by_folder(recs))
     remote_ok = remote_configured()
     jobs = installed_jobs()
     failing = {
@@ -3278,7 +3297,12 @@ def cmd_status(args: argparse.Namespace) -> int:
             low=low,
             low_space_bytes=int(CFG.low_space_gib * GiB),
             chrome_clones=clones,
-            archives={"count": len(recs), "bytes": archived, "location": location},
+            archives={
+                "count": len(recs),
+                "bytes": archived,
+                "location": location,
+                "locations": locations,
+            },
             remote_configured=remote_ok,
             config={"path": CONFIG_PATH, "loaded": CONFIG_PATH.exists()},
             scan_roots=CFG.scan_roots,
@@ -3291,7 +3315,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"({'LOW' if low else 'ok'}, alert below {CFG.low_space_gib:g} GiB)"
     )
     print(f"chrome clones: {clones} leaked dirs")
-    print(f"archives: {len(recs)} on {location} ({fmt(archived)})")
+    print(f"archives: {len(recs)} on {', '.join(locations) or location} ({fmt(archived)})")
     print(f"remote '{CFG.remote}': {'configured' if remote_ok else 'NOT configured'}")
     cfg_state = "loaded" if CONFIG_PATH.exists() else "defaults (no file)"
     print(
@@ -3410,6 +3434,49 @@ def check_sweeps() -> Iterator[Check]:
         )
 
 
+REMOTE_FOLDER_MISSING = "does not exist"
+
+
+def _remote_folder_problem(folder: str) -> str:
+    """Why folder cannot be listed, or "" if it can. Listing it proves that the sign-in
+    still works; a revoked token does not show in rclone's config."""
+    try:
+        r = run(["rclone", "lsf", "--max-depth", "1", folder], check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        return "cannot be reached: no answer within 60 s"
+    if r.returncode in RCLONE_NOT_FOUND:
+        return REMOTE_FOLDER_MISSING
+    if r.returncode != 0:
+        return f"cannot be reached: {r.stderr.strip()[-200:] or f'rclone exit {r.returncode}'}"
+    return ""
+
+
+def check_archive_folders(recs: list[ArchiveRecord]) -> Check:
+    """A missing folder is a failure. One that cannot be reached is only a warning,
+    because the machine may be offline."""
+    folders = archives_by_folder(recs)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        found = dict(zip(folders, pool.map(_remote_folder_problem, folders), strict=True))
+    problems = {folder: problem for folder, problem in found.items() if problem}
+    if not problems:
+        return Check("archives", "ok", f"{len(recs)} recorded, remote reachable")
+    missing = REMOTE_FOLDER_MISSING in problems.values()
+    fixes = {
+        "look in the trash of the remote; `diskguard archives --verify` lists what is missing"
+        if problem == REMOTE_FOLDER_MISSING
+        # ":local" starts with a colon
+        else f"`rclone config reconnect {folder[:1]}{folder[1:].partition(':')[0]}:`"
+        for folder, problem in problems.items()
+    }
+    listed = "; ".join(f"{f} {p} ({len(folders[f])} archives)" for f, p in problems.items())
+    return Check(
+        "archives",
+        "fail" if missing else "warn",
+        f"{len(recs)} recorded, but {listed}",
+        "; ".join(sorted(fixes)),
+    )
+
+
 def check_archives() -> Check:
     try:
         recs = read_manifest()
@@ -3421,27 +3488,7 @@ def check_archives() -> Check:
     if ready and not recs:
         return Check("archives", "ok", f"0 recorded; remote {CFG.remote!r} is configured")
     if ready:
-        folder = archive_folder(recs[-1])
-        remote = folder[:1] + folder[1:].partition(":")[0]  # ":local" starts with a colon
-        # Listing the folder proves the sign-in still works; a revoked token does not
-        # show in rclone's config. Only a warning, because the machine may be offline.
-        try:
-            r = run(["rclone", "lsf", "--max-depth", "1", folder], check=False, timeout=60)
-            if r.returncode in RCLONE_NOT_FOUND:
-                return Check(
-                    "archives",
-                    "fail",
-                    f"{len(recs)} recorded, but {folder} does not exist",
-                    "look in the trash of the remote; `diskguard archives --verify` lists "
-                    "what is missing",
-                )
-            error = r.stderr.strip()[-200:] if r.returncode else ""
-        except subprocess.TimeoutExpired:
-            error = "no answer within 60 s"
-        if error:
-            detail = f"{len(recs)} recorded, but {remote!r} cannot be reached: {error}"
-            return Check("archives", "warn", detail, f"`rclone config reconnect {remote}:`")
-        return Check("archives", "ok", f"{len(recs)} recorded, remote reachable")
+        return check_archive_folders(recs)
     problem = (
         f"missing {', '.join(missing)}" if missing else f"no rclone remote named {CFG.remote!r}"
     )

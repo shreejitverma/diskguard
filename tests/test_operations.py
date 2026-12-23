@@ -325,6 +325,10 @@ def test_an_unreadable_worktree_stops_neither_the_sweep_nor_the_lists(
         }
         assert [o["paths"] for o in doc["other_worktrees"]] == [[str(beside)]]
         assert [n for n in doc["notes"] if str(hidden) in n]
+        sized = run_json(capsys, "worktrees", "--sizes")
+        sizes = {w["path"]: w["bytes"] for w in sized["worktrees"]}
+        assert sizes[str(hidden_agent)] is None and sizes[str(agent)] > 0
+        assert sized["other_worktrees"][0]["bytes"] > 0
 
         report = run_json(capsys, "report", "--category", "ai", "--min-mib", "0")
         assert str(beside.parent) in [r["path"] for r in report["locations"]]
@@ -828,6 +832,91 @@ def test_archives_are_looked_for_where_they_were_put_after_a_config_change(
     fake_tool(tmp_path / "signed-out", "rclone", "echo 'token expired' >&2; exit 1")
     monkeypatch.setenv("PATH", f"{tmp_path / 'signed-out'}{os.pathsep}{os.environ['PATH']}")
     assert "reconnect :local:" in dg.check_archives().fix
+
+
+@needs_pipeline
+def test_doctor_checks_every_folder_that_holds_archives(
+    archived: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Up to 0.2.0 a renamed machine started a second folder beside the first."""
+    monkeypatch.setattr(dg, "remote_configured", lambda: True)
+    first = dg.CFG.remote_base
+    root = tmp_path / "second-root"
+    monkeypatch.setattr(dg, "CFG", dataclasses.replace(dg.CFG, remote_root=str(root)))
+    second = dg.CFG.remote_base
+    new = archived.parent / "new"
+    new.write_text("x")
+    assert dg.archive_one(new, keep=True, dry_run=False, include_regenerable=False)
+
+    assert dg.check_archives().status == "ok"
+    archives = run_json(capsys, "status")["archives"]
+    assert (archives["location"], archives["locations"]) == (second, [first, second])
+    assert dg.main(["status"]) == 0
+    assert f"2 on {first}, {second} " in capsys.readouterr().out
+
+    shutil.rmtree(tmp_path / "remote")
+    older_gone = dg.check_archives()
+    assert older_gone.status == "fail"
+    assert f"{first} does not exist (1 archives)" in older_gone.detail
+    assert second not in older_gone.detail
+
+    script = f"case \"$*\" in *{root}*) echo 'token expired' >&2; exit 1;; *) exit 3;; esac"
+    fake_tool(tmp_path / "half", "rclone", script)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'half'}{os.pathsep}{os.environ['PATH']}")
+    both = dg.check_archives()
+    assert both.status == "fail" and f"{first} does not exist" in both.detail
+    assert f"{second} cannot be reached: token expired" in both.detail
+
+    fake_tool(tmp_path / "half", "rclone", "exit 1")
+    silent = dg.check_archives()
+    assert silent.status == "warn" and "cannot be reached" in silent.detail
+
+
+@needs_pipeline
+def test_a_remote_root_named_like_the_host_is_not_taken_for_the_host_folder(
+    env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(dg, "remote_configured", lambda: True)
+    rename_host(monkeypatch, "box")
+    root = tmp_path / "backups/box"
+    monkeypatch.setattr(dg, "CFG", dataclasses.replace(dg.CFG, remote_root=str(root)))
+    src = env / "file"
+    src.write_text("x")
+    assert dg.archive_one(src, keep=True, dry_run=False, include_regenerable=False)
+    assert run_json(capsys, "status")["archives"]["location"] == f":local:{root}/box"
+    assert dg.check_archives().status == "ok"
+    assert dg.main(["archives", "--verify"]) == 0
+    shutil.rmtree(root / "box")
+    assert dg.check_archives().status == "fail"
+
+
+@pytest.mark.parametrize(
+    ("home", "path", "remote", "folder"),
+    [
+        ("/Users/me", "/Users/me/a", "g:Backups/box/a", "g:Backups/box"),
+        ("/Users/me", "/Users/me/a", "g:Backups/box/box/a", "g:Backups/box/box"),
+        ("/Users/me", "/Users/me/box/a", "g:Backups/box/box/a", "g:Backups/box"),
+        ("/Users/box", "/Users/box/a", "g:Backups/box/box/a", "g:Backups/box/box"),
+        ("/Users/me", "/Users/gone/a", "g:Backups/box/box/a", "g:Backups/box/box"),
+        ("/Users/me", "/data/a", "g:Backups/box/box/_root/data/a", "g:Backups/box/box"),
+        ("/Users/me", "/Users/me/a", "g:Backups/box/elsewhere", "g:Backups/box"),
+        ("/Users/me", "/Users/me/a", "g:Backups/renamed/a", "g:Backups/renamed"),
+    ],
+)
+def test_archive_folder_is_what_precedes_the_archived_path(
+    home: str, path: str, remote: str, folder: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archives land at <remote_root>/<host>/<path relative to ~>.<stamp>.tar.zst."""
+    monkeypatch.setattr(dg, "HOME", Path(home))
+    stamp = "20260101T000000Z"
+    rec = dg.ArchiveRecord(path, f"{remote}.{stamp}.tar.zst", "m", 1, 1, stamp, "box", [])
+    assert dg.archive_folder(rec) == folder
 
 
 @needs_pipeline

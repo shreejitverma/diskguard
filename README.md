@@ -156,6 +156,7 @@ diskguard restore ~/github/old-project
 Archives land at `<remote>:<remote_root>/<host>/<path relative to ~>.<UTC stamp>.tar.zst`.
 The manifest is `~/.local/share/diskguard/manifest.jsonl`, mirrored to `<remote>:<remote_root>/<host>/_manifest.jsonl` after every archive.
 `<host>` is the name the machine had when it first archived something: later archives follow the newest record in the manifest, because macOS can rename itself on another network.
+`diskguard doctor` checks every folder that holds a recorded archive, also after you change `remote` or `remote_root`.
 The mirror keeps records that only it has, so a replacement machine with the same host name does not erase them; copy the mirror to the local path to restore from it there.
 Archives are ordinary files, so they stay reachable from the Drive web UI without diskguard.
 

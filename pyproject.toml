@@ -27,7 +27,12 @@ Issues = "https://github.com/shreejitverma/diskguard/issues"
 diskguard = "diskguard:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pytest-xdist>=3.9.0",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -43,12 +48,15 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["conftest", "diskguard"]
+
 [tool.mypy]
 strict = true
 files = ["diskguard.py"]
 
 [tool.pytest.ini_options]
-addopts = "-ra --strict-markers --strict-config"
+addopts = "-ra --strict-markers --strict-config -n 4"
 testpaths = ["tests"]
 filterwarnings = ["error"]
 xfail_strict = true

@@ -11,56 +11,7 @@ from pathlib import Path
 import pytest
 
 import diskguard as dg
-
-OLD = time.time() - 60 * 86400
-
-
-def age(path: Path, ts: float = OLD) -> None:
-    """Backdate path and, if a directory, everything directly inside it."""
-    targets = [path, *path.iterdir()] if path.is_dir() else [path]
-    for p in targets:
-        os.utime(p, (ts, ts), follow_symlinks=False)
-
-
-@pytest.fixture
-def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    home = tmp_path / "home"
-    (home / "github").mkdir(parents=True)
-    monkeypatch.setattr(dg, "HOME", home)
-    monkeypatch.setattr(
-        dg,
-        "CFG",
-        dg.Config(
-            remote=":local",
-            remote_root=str(tmp_path / "remote"),
-            state_dir=tmp_path / "state",
-            log_dir=tmp_path / "logs",
-            scan_roots=(home / "github",),
-        ),
-    )
-    monkeypatch.setattr(dg, "CONFIG_ERROR", None)
-    monkeypatch.setattr(dg, "CONFIG_PATH", tmp_path / "config.toml")
-    monkeypatch.setattr(dg, "notify", lambda *a: None)
-    monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
-    return home
-
-
-def git(*args: str, cwd: Path) -> str:
-    return subprocess.run(
-        ["git", *args], cwd=cwd, check=True, text=True, capture_output=True
-    ).stdout
-
-
-def make_repo(path: Path) -> Path:
-    path.mkdir(parents=True)
-    git("init", "-q", "-b", "main", cwd=path)
-    git("config", "user.email", "t@example.com", cwd=path)
-    git("config", "user.name", "t", cwd=path)
-    (path / "README.md").write_text("hi\n")
-    git("add", ".", cwd=path)
-    git("commit", "-qm", "init", cwd=path)
-    return path
-
+from conftest import OLD, add_worktree, age, backdate_worktree, git, make_repo
 
 # ------------------------------------------------------------ stale artifacts
 
@@ -114,20 +65,6 @@ def test_find_regenerable_skips_git_and_nested(env: Path) -> None:
 
 
 # ------------------------------------------------------------ agent worktrees
-
-
-def add_worktree(repo: Path, name: str) -> Path:
-    wt = repo / ".claude" / "worktrees" / name
-    git("worktree", "add", "-q", "-b", name, str(wt), cwd=repo)
-    return wt
-
-
-def backdate_worktree(wt: Path) -> None:
-    gitdir = Path((wt / ".git").read_text().split("gitdir:", 1)[1].strip())
-    for p in (gitdir / "index", gitdir / "HEAD", gitdir / "logs" / "HEAD"):
-        if p.exists():
-            os.utime(p, (OLD, OLD))
-    os.utime(wt, (OLD, OLD))
 
 
 def test_worktree_sweep_removes_clean_idle_keeps_branch_and_dirty(env: Path) -> None:

@@ -1,0 +1,352 @@
+"""The operator's view: JSON, history, doctor, models, and archive integrity."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import plistlib
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import diskguard as dg
+from conftest import OLD, add_worktree, age, backdate_worktree, make_repo
+
+needs_pipeline = pytest.mark.skipif(
+    not all(shutil.which(t) for t in ("tar", "zstd", "rclone")), reason="needs tar, zstd, rclone"
+)
+
+
+def run_json(capsys: pytest.CaptureFixture[str], *argv: str, code: int = 0) -> dict[str, Any]:
+    capsys.readouterr()
+    assert dg.main([*argv, "--json"]) == code
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["schema_version"] == 1
+    assert doc["command"] == argv[0]
+    return doc
+
+
+def fake_sweeps(monkeypatch: pytest.MonkeyPatch, **results: dg.Result) -> None:
+    sweeps = {n: (lambda dry, n=n: results.get(n) or dg.Result(n)) for n in dg.SWEEP_NAMES}
+    monkeypatch.setattr(dg, "SWEEPS", sweeps)
+
+
+# ------------------------------------------------------------ JSON
+
+
+def test_every_read_command_prints_exactly_one_json_document(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_repo(env / "github/r")
+    for command in ("status", "worktrees", "models", "candidates", "history", "archives"):
+        run_json(capsys, command)
+    run_json(capsys, "report", "--min-mib", "0")
+
+
+def test_sweep_json_keeps_progress_off_stdout_and_sizes_a_dry_run(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = env / "github/web"
+    (project / "node_modules").mkdir(parents=True)
+    (project / "node_modules/a.js").write_bytes(os.urandom(3 * 1024 * 1024))
+    (project / "package.json").write_text("{}")
+    age(project)
+
+    doc = run_json(capsys, "sweep", "--only", "artifacts", "--dry-run")
+
+    sweep = doc["sweeps"]["artifacts"]
+    assert doc["dry_run"] is True
+    assert sweep["targets"] == [str(project / "node_modules")]
+    assert 3 * 1024**2 <= sweep["bytes"] < 4 * 1024**2
+    assert (project / "node_modules").exists()
+    assert not dg.history_path().exists()  # a dry run is not history
+
+
+def test_worktrees_json_lists_every_blocker(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = make_repo(env / "github/r")
+    (repo / ".git/info").mkdir(exist_ok=True)
+    (repo / ".git/info/exclude").write_text("out\n.env\n")
+    wt = add_worktree(repo, "w")
+    (wt / "out").mkdir()
+    (wt / "out/x").write_text("x")
+    (wt / ".env").write_text("SECRET=1")
+    backdate_worktree(wt)
+
+    doc = run_json(capsys, "worktrees", "--sizes")
+
+    assert doc["counts"] == {"unsafe": 1}
+    (row,) = doc["worktrees"]
+    assert sorted(row["blockers"]) == ["ignored data: .env", "ignored data: out"]
+    assert row["bytes"] > 0
+
+    assert dg.main(["worktrees"]) == 0
+    assert "worktree_disposable = [" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------ history and doctor
+
+
+def test_history_totals_runs_and_leaves_out_idle_ones(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_sweeps(monkeypatch)
+    dg.main(["sweep", "--only", "chrome"])
+    assert run_json(capsys, "history")["runs"] == []
+
+    free = iter([10, 10, 13, 13] * 2)
+    monkeypatch.setattr(dg, "free_bytes", lambda *a: next(free) * dg.GiB)
+    fake_sweeps(monkeypatch, chrome=dg.Result("chrome", removed=2))
+    dg.main(["sweep", "--only", "chrome"])
+    dg.main(["sweep", "--only", "chrome"])
+    with dg.history_path().open("a") as fh:
+        fh.write('{"finished": "2026-')  # torn by a crash
+    doc = run_json(capsys, "history")
+    row = doc["sweeps"]["chrome"]
+    assert (row["runs"], row["removed"], row["bytes"]) == (2, 4, 6 * dg.GiB)
+    assert run_json(capsys, "history", "--days", "0")["runs"] == []
+
+
+def healthy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dg, "remote_configured", lambda: True)
+    monkeypatch.setattr(dg, "unloaded_jobs", lambda: [])
+    monkeypatch.setattr(dg, "free_bytes", lambda *a: 500 * dg.GiB)
+
+
+def write_schedule() -> None:
+    dg.LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
+    for label, job in dg.expected_plists().items():
+        (dg.LAUNCH_AGENTS / f"{label}.plist").write_bytes(plistlib.dumps(job))
+
+
+def checks(doc: dict[str, Any]) -> dict[str, str]:
+    return {c["name"]: c["status"] for c in doc["checks"]}
+
+
+@pytest.mark.skipif(not dg.IS_MACOS, reason="launchd")
+def test_doctor_reports_schedule_drift_after_a_config_change(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    healthy(monkeypatch)
+    assert checks(run_json(capsys, "doctor"))["schedule"] == "warn"
+    write_schedule()
+    assert checks(run_json(capsys, "doctor"))["schedule"] == "ok"
+    # The threshold is baked into the watch job, so editing the config is not enough.
+    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, low_space_gib=120.0))
+    doc = run_json(capsys, "doctor")
+    (schedule,) = [c for c in doc["checks"] if c["name"] == "schedule"]
+    assert schedule["status"] == "warn"
+    assert "watch" in schedule["detail"] and "daily" not in schedule["detail"]
+
+
+def test_doctor_turns_unhealthy_when_a_sweep_keeps_failing_and_recovers(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """pnpm failed five nights running and nothing said so."""
+    healthy(monkeypatch)
+    fake_sweeps(monkeypatch, caches=dg.Result("tool-caches", failures=["pnpm store: exit 226"]))
+    assert dg.main(["sweep", "--only", "caches"]) == 1
+    assert checks(run_json(capsys, "doctor"))["sweep caches"] == "warn"
+    assert dg.main(["sweep", "--only", "caches"]) == 1
+    doc = run_json(capsys, "doctor", code=1)
+    assert doc["healthy"] is False
+    assert "2 run(s) in a row: pnpm store" in str(doc["checks"])
+    assert "failing sweeps: caches" in (dg.main(["status"]), capsys.readouterr().out)[1]
+    dg.main(["sweep", "--only", "caches", "--dry-run"])  # must not clear the record
+    assert "sweep caches" in checks(run_json(capsys, "doctor", code=1))
+    fake_sweeps(monkeypatch)
+    assert dg.main(["sweep", "--only", "caches"]) == 0
+    assert "sweep caches" not in checks(run_json(capsys, "doctor"))
+
+
+def test_doctor_runs_with_a_broken_config(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    healthy(monkeypatch)
+    monkeypatch.setattr(dg, "CONFIG_ERROR", "config.toml: unknown key(s) remot")
+    assert checks(run_json(capsys, "doctor", code=1))["config"] == "fail"
+
+
+def test_damaged_manifest_is_reported_never_skipped(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    healthy(monkeypatch)
+    dg.CFG.state_dir.mkdir()
+    dg.CFG.manifest.write_text('{"path": "/x", "remo\n')
+    assert dg.main(["archives"]) == 1
+    assert "line 1 is damaged" in capsys.readouterr().err
+    assert checks(run_json(capsys, "doctor", code=1))["archives"] == "fail"
+
+
+# ------------------------------------------------------------ models
+
+
+def hf_blob(hub: Path, repo: str, name: str, mib: int) -> Path:
+    blob = hub / repo / "blobs" / name
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    blob.write_bytes(os.urandom(mib * 1024 * 1024))
+    return blob
+
+
+def test_models_are_sized_once_per_blob_with_the_command_to_remove_them(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub = env / ".cache/huggingface/hub"
+    blob = hf_blob(hub, "models--org--big", "abc", 3)
+    for revision in ("r1", "r2"):  # two snapshots share one blob
+        snapshot = hub / "models--org--big/snapshots" / revision
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").symlink_to(blob)
+    shared = hub / "blobs/ab/shared"  # newer layout: blobs/ link to a store-wide folder
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(os.urandom(2 * 1024 * 1024))
+    (hub / "datasets--org--d/blobs").mkdir(parents=True)
+    (hub / "datasets--org--d/blobs/x").symlink_to(shared)
+    os.utime(shared, (OLD, OLD))
+
+    ollama = env / ".ollama/models"
+    (ollama / "blobs").mkdir(parents=True)
+    (ollama / "blobs/sha256-aa").write_bytes(os.urandom(1024 * 1024))
+    layer = {"digest": "sha256:aa", "size": 1}
+    for path in ("registry.ollama.ai/library/qwen/8b", "hf.co/me/tuned/latest"):
+        manifest = ollama / "manifests" / path
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"config": layer, "layers": [layer]}))
+    (ollama / "manifests/registry.ollama.ai/library/qwen/bad").write_text("{")
+
+    models = run_json(capsys, "models")["models"]
+
+    assert [(m["remove"], round(m["bytes"] / 1024**2)) for m in models] == [
+        ("hf cache rm model/org/big", 3),
+        ("hf cache rm dataset/org/d", 2),
+        ("ollama rm hf.co/me/tuned:latest", 1),
+        ("ollama rm qwen:8b", 1),
+    ]
+    idle = run_json(capsys, "models", "--idle-days", "30")["models"]
+    assert [m["name"] for m in idle] == ["dataset/org/d"]
+
+
+def test_partial_download_sweep_takes_only_abandoned_partials(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = env / ".cache/huggingface/hub"
+    whole = hf_blob(hub, "models--o--m", "whole", 1)
+    old = hf_blob(hub, "models--o--m", "a.incomplete", 1)
+    fresh = hf_blob(hub, "models--o--m", "b.incomplete", 1)
+    held = hf_blob(hub, "models--o--m", "c.incomplete", 1)
+    ollama = env / ".ollama/models/blobs"
+    ollama.mkdir(parents=True)
+    partial, layer = ollama / "sha256-aa-partial-0", ollama / "sha256-aa"
+    partial.write_text("x")
+    layer.write_text("x")
+    for path in (whole, old, held, partial, layer):
+        os.utime(path, (OLD, OLD))
+    monkeypatch.setattr(dg, "open_files", lambda max_age=5.0: (str(held.resolve()),))
+
+    res = dg.sweep_partial_downloads(dry_run=False)
+
+    assert (res.removed, res.skipped) == (2, 2)
+    assert not old.exists() and not partial.exists()
+    assert all(p.exists() for p in (whole, fresh, held, layer))
+
+
+# ------------------------------------------------------------ archives
+
+
+@pytest.fixture
+def archived(env: Path) -> Path:
+    src = env / "data/proj"
+    (src / "sub").mkdir(parents=True)
+    (src / "sub/run.sh").write_text("#!/bin/sh\n")
+    (src / "sub/run.sh").chmod(0o750)
+    os.utime(src / "sub/run.sh", (OLD, OLD))
+    os.utime(src, (OLD, OLD))
+    src.chmod(0o555)
+    assert dg.archive_one(src, keep=True, dry_run=False, include_regenerable=False)
+    src.chmod(0o755)
+    shutil.rmtree(src)
+    return src
+
+
+@needs_pipeline
+def test_restore_brings_back_modes_and_times_and_leaves_no_staging(archived: Path) -> None:
+    assert dg.main(["restore", str(archived)]) == 0
+    assert (archived / "sub/run.sh").stat().st_mode & 0o777 == 0o750
+    assert (archived / "sub/run.sh").stat().st_mtime == pytest.approx(OLD, abs=1)
+    assert archived.stat().st_mode & 0o777 == 0o555
+    assert archived.stat().st_mtime == pytest.approx(OLD, abs=1)
+    assert [p.name for p in archived.parent.iterdir()] == ["proj"]
+    archived.chmod(0o755)
+
+
+@needs_pipeline
+def test_restore_of_a_corrupt_archive_writes_nothing(
+    archived: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (rec,) = dg.read_manifest()
+    remote = Path(rec.remote.removeprefix(":local:"))
+    data = bytearray(remote.read_bytes())
+    data[-1] ^= 0xFF
+    remote.write_bytes(data)
+    assert dg.main(["restore", str(archived)]) == 1
+    assert "nothing was written" in capsys.readouterr().out
+    assert list(archived.parent.iterdir()) == []
+
+
+@needs_pipeline
+def test_restore_refuses_when_the_disk_cannot_hold_it(
+    archived: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(dg, "free_bytes", lambda *a: 0)
+    assert dg.main(["restore", str(archived)]) == 1
+    assert "free some space" in capsys.readouterr().err
+    assert not archived.exists()
+
+
+@needs_pipeline
+def test_archives_verify_finds_missing_and_altered_objects(
+    archived: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_json(capsys, "archives", "--verify")["problems"] == []
+    (rec,) = dg.read_manifest()
+    remote = Path(rec.remote.removeprefix(":local:"))
+    remote.write_bytes(b"other")
+    doc = run_json(capsys, "archives", "--verify", code=1)
+    assert [p["problem"] for p in doc["problems"]] == ["checksum or size differs"]
+    remote.unlink()
+    assert dg.main(["archives", "--verify"]) == 1
+    assert "PROBLEM\tmissing" in capsys.readouterr().out
+    shutil.rmtree(dg.CFG.remote_root)
+    assert dg.main(["archives", "--verify"]) == 1  # unreachable is not "0 problems"
+    assert "could not verify" in capsys.readouterr().err
+
+
+def test_archives_filter_and_limit(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    dg.CFG.state_dir.mkdir()
+    with dg.CFG.manifest.open("w") as fh:
+        for i in range(5):
+            rec = dg.ArchiveRecord(f"/h/Proj{i}", f"r:{i}", "m", 1, 2, f"2026010{i}", "h", [])
+            fh.write(json.dumps(dg.dataclasses.asdict(rec)) + "\n")
+    dg.main(["archives", "--limit", "2"])
+    out = capsys.readouterr().out
+    assert "newest 2 of 5" in out and "Proj4" in out and "Proj2" not in out
+    assert len(run_json(capsys, "archives", "proj3")["archives"]) == 1
+
+
+def test_uv_cache_drops_downloadable_wheels_only_above_its_cap(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dg, "have", lambda tool: tool == "uv")
+    monkeypatch.setattr(dg, "tool_output_path", lambda cmd: env if cmd[0] == "uv" else None)
+    (env / "wheel").write_bytes(os.urandom(2 * 1024 * 1024))
+    assert dg.sweep_caches(dry_run=True).notes == ["would run: uv cache prune"]
+    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, uv_cache_cap_gib=1 / 1024))
+    assert dg.sweep_caches(dry_run=True).notes == ["would run: uv cache prune --ci"]
+
+
+def test_history_timestamps_carry_a_zone(env: Path) -> None:
+    assert dt.datetime.fromisoformat(dg.now_iso()).tzinfo is not None
+    assert abs(dt.datetime.fromisoformat(dg.now_iso()).timestamp() - time.time()) < 5

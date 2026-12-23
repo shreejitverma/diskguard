@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""diskguard - free and keep free the disk of an AI-heavy development Mac.
+"""diskguard - free and keep free the disk of a machine that runs AI agents.
 
-  report     Where the space is: AI workspace, dev caches, VMs, user data.
-  worktrees  Every AI-agent git worktree and whether it is safe to remove.
-  sweep      Reclaim space that is provably regenerable or redundant: leaked
-             Chrome code-sign clones, idle clean agent worktrees, stale build
-             artifacts, Xcode DerivedData, and capped tool caches.
-  archive    Move cold data to Google Drive (or any MD5-capable rclone remote) as
-             a streamed tar.zst; the local copy is deleted only after Drive's
-             server-side MD5 matches the bytes sent and nothing changed.
-  restore    Stream an archive back, MD5-verified.
-  install    Schedule sweeps with launchd.
+Look (read-only):
+  status      Free space, schedule and archive summary (default).
+  report      Where the space is: AI workspace, dev caches, VMs, user data.
+  worktrees   Every AI-agent git worktree and whether it is safe to remove.
+  models      Local model weights by store, size and last use.
+  candidates  Cold repos and downloads worth archiving.
+  history     What scheduled and manual sweeps reclaimed.
+  doctor      Whether diskguard itself is healthy; exits 1 if not.
 
-Running with no arguments prints disk status.
+Act:
+  sweep       Reclaim space that is provably regenerable or redundant.
+  archive     Move cold data to Google Drive (or any MD5-capable rclone remote);
+              the local copy goes only after the remote's MD5 matches.
+  restore     Bring an archive back, MD5-verified before it appears.
+  install     Schedule sweeps.
+
+Read-only commands and `sweep` take --json for a stable machine-readable form.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import contextlib
 import dataclasses
@@ -31,6 +37,7 @@ import math
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -42,9 +49,12 @@ import time
 import tomllib
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
+
+__version__ = "0.2.0"
 
 HOME = Path.home()
+IS_MACOS = sys.platform == "darwin"
 GiB = 1024**3
 
 # ---------------------------------------------------------------- configuration
@@ -81,6 +91,8 @@ class Config:
     artifact_idle_days: float = 21.0
     derived_data_idle_days: float = 21.0
     chrome_clone_min_age_min: float = 10.0
+    partial_download_idle_days: float = 3.0
+    uv_cache_cap_gib: float = 30.0
     npm_cache_cap_gib: float = 8.0
     pip_cache_cap_gib: float = 5.0
     go_cache_cap_gib: float = 5.0
@@ -89,7 +101,15 @@ class Config:
     scan_roots: tuple[Path, ...] = dataclasses.field(default_factory=default_scan_roots)
     agent_worktree_markers: tuple[str, ...] = DEFAULT_AGENT_WORKTREE_MARKERS
     worktree_disposable: tuple[str, ...] = ()
-    sweeps: tuple[str, ...] = ("chrome", "worktrees", "treehouse", "artifacts", "xcode", "caches")
+    sweeps: tuple[str, ...] = (
+        "chrome",
+        "worktrees",
+        "treehouse",
+        "artifacts",
+        "partials",
+        "xcode",
+        "caches",
+    )
 
     @property
     def manifest(self) -> Path:
@@ -205,7 +225,7 @@ def _parse_disposable_rule(rule: str) -> tuple[str | None, tuple[str, ...]]:
     return (repo or None), parts
 
 
-SWEEP_NAMES = ("chrome", "worktrees", "treehouse", "artifacts", "xcode", "caches")
+SWEEP_NAMES = ("chrome", "worktrees", "treehouse", "artifacts", "partials", "xcode", "caches")
 
 
 def _initial_config() -> tuple[Config, str | None]:
@@ -240,9 +260,37 @@ CFG, CONFIG_ERROR = _initial_config()
 # ---------------------------------------------------------------- utilities
 
 
+JSON_SCHEMA_VERSION = 1
+_JSON_MODE = False  # set by main(): stdout carries one JSON document, progress goes to stderr
+
+
+def emit_json(command: str, **payload: object) -> None:
+    """The --json contract: one object, sizes in bytes, ages in days, times in ISO
+    8601. Keys are only added within a schema_version, never renamed or removed."""
+
+    def encode(value: object) -> object:
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return dataclasses.asdict(value)
+        return str(value)
+
+    document = {"schema_version": JSON_SCHEMA_VERSION, "command": command, **payload}
+    print(json.dumps(document, indent=2, default=encode))
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def tilde(path: Path | str) -> str:
+    """path with the home directory shortened to ~, for display only."""
+    text = str(path)
+    home = str(HOME)
+    return "~" + text[len(home) :] if text == home or text.startswith(home + "/") else text
+
+
 def log(msg: str) -> None:
     line = f"{dt.datetime.now().isoformat(timespec='seconds')} {msg}"
-    print(line, flush=True)
+    print(line, flush=True, file=sys.stderr if _JSON_MODE else sys.stdout)
     try:
         CFG.log_dir.mkdir(parents=True, exist_ok=True)
         path = CFG.log_dir / "diskguard.log"
@@ -255,6 +303,12 @@ def log(msg: str) -> None:
 LOG_MAX_BYTES = 5 * 1024 * 1024
 
 
+def rotate(path: Path) -> None:
+    """Move path aside as its single previous generation if it is over the cap."""
+    if path.stat().st_size > LOG_MAX_BYTES:
+        path.replace(path.with_name(path.name + ".1"))
+
+
 def rotate_logs() -> None:
     """Keep one previous generation of every log above LOG_MAX_BYTES. A lock plus a
     re-stat under it stops two scheduled jobs from rotating the same file twice,
@@ -262,11 +316,14 @@ def rotate_logs() -> None:
     with contextlib.suppress(OSError), (CFG.log_dir / ".rotate.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for path in CFG.log_dir.iterdir():
-            if path.suffix in {".log", ".out", ".err"} and path.stat().st_size > LOG_MAX_BYTES:
-                path.replace(path.with_name(path.name + ".1"))
+            if path.suffix in {".log", ".out", ".err"}:
+                rotate(path)
 
 
-def free_bytes(path: Path = Path("/System/Volumes/Data")) -> int:
+DATA_VOLUME = Path("/System/Volumes/Data")
+
+
+def free_bytes(path: Path = DATA_VOLUME) -> int:
     st = os.statvfs(path)
     return st.f_bavail * st.f_frsize
 
@@ -411,6 +468,12 @@ class Result:
     skipped: int = 0
     notes: list[str] = dataclasses.field(default_factory=list)
     failures: list[str] = dataclasses.field(default_factory=list)
+    targets: list[Path] = dataclasses.field(default_factory=list)  # removed, or would be
+    bytes: int = 0  # free-space gain of a real run; apparent size of targets in a dry run
+
+    def take(self, path: Path) -> None:
+        self.removed += 1
+        self.targets.append(path)
 
     def fail(self, message: str) -> None:
         """Record something that should have worked: shown, and makes the run exit 1."""
@@ -455,7 +518,7 @@ def sweep_chrome_clones(dry_run: bool) -> Result:
                 except OSError as exc:
                     res.fail(f"{clone}: {exc}")
                     continue
-            res.removed += 1
+            res.take(clone)
     return res
 
 
@@ -655,7 +718,12 @@ class WorktreeState:
     tree: Worktree
     verdict: str  # removable | in-use | locked | recent | unsafe
     idle_days: float
-    detail: str = ""
+    blockers: tuple[str, ...] = ()
+
+    @property
+    def detail(self) -> str:
+        more = f" (+{len(self.blockers) - 1} more)" if len(self.blockers) > 1 else ""
+        return self.blockers[0] + more if self.blockers else ""
 
 
 def classify_worktree(repo: Path, wt: Worktree, cwds: set[Path], now: float) -> WorktreeState:
@@ -669,8 +737,7 @@ def classify_worktree(repo: Path, wt: Worktree, cwds: set[Path], now: float) -> 
         return WorktreeState(repo, wt, "recent", idle)
     blockers = worktree_blockers(wt.path, repo.name)
     if blockers:
-        extra = f" (+{len(blockers) - 1} more)" if len(blockers) > 1 else ""
-        return WorktreeState(repo, wt, "unsafe", idle, blockers[0] + extra)
+        return WorktreeState(repo, wt, "unsafe", idle, tuple(blockers))
     return WorktreeState(repo, wt, "removable", idle)
 
 
@@ -684,7 +751,7 @@ def agent_worktrees(cwds: set[Path], now: float) -> Iterator[WorktreeState]:
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                yield WorktreeState(repo, wt, "unsafe", 0.0, f"cannot inspect: {exc}")
+                yield WorktreeState(repo, wt, "unsafe", 0.0, (f"cannot inspect: {exc}",))
 
 
 def sweep_agent_worktrees(dry_run: bool) -> Result:
@@ -708,7 +775,7 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
                 res.fail(f"git refused {st.tree.path}: {r.stderr.strip()}")
                 continue
             touched.add(st.repo)
-        res.removed += 1
+        res.take(st.tree.path)
         verb = "would remove" if dry_run else "removed"
         res.notes.append(f"{verb} {st.tree.path} (branch {st.tree.branch} kept)")
     for repo in touched:
@@ -736,26 +803,70 @@ def du_bytes(path: Path, timeout: float = 120) -> int | None:
     return _du_measure(path, timeout=timeout)[0]
 
 
+def measure(paths: list[Path], timeout: float = 30) -> dict[Path, int | None]:
+    """du_bytes of many paths, WALK_THREADS at a time."""
+    with concurrent.futures.ThreadPoolExecutor(WALK_THREADS) as pool:
+        return dict(zip(paths, pool.map(lambda p: du_bytes(p, timeout), paths), strict=True))
+
+
+def common_ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
+    """The ignored paths that hold back the most worktrees, as `repo:path` rules."""
+    counts = collections.Counter(
+        f"{st.repo.name}:{b.removeprefix('ignored data: ')}"
+        for st in states
+        for b in st.blockers
+        if b.startswith("ignored data: ")
+    )
+    return counts.most_common(5)
+
+
 def cmd_worktrees(args: argparse.Namespace) -> int:
-    states = list(agent_worktrees(process_cwds(), time.time()))
+    states = sorted(
+        agent_worktrees(process_cwds(), time.time()),
+        key=lambda s: (s.verdict != "removable", -s.idle_days),
+    )
+    counts = collections.Counter(st.verdict for st in states)
+    sizes = measure([st.tree.path for st in states]) if args.sizes else {}
+    if args.json:
+        emit_json(
+            "worktrees",
+            counts=counts,
+            worktrees=[
+                {
+                    "repo": st.repo,
+                    "path": st.tree.path,
+                    "branch": st.tree.branch,
+                    "verdict": st.verdict,
+                    "idle_days": round(st.idle_days, 2),
+                    "blockers": st.blockers,
+                    **({"bytes": sizes[st.tree.path]} if args.sizes else {}),
+                }
+                for st in states
+            ],
+        )
+        return 0
     if not states:
         print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
         return 0
-    counts: dict[str, int] = {}
-    for st in states:
-        counts[st.verdict] = counts.get(st.verdict, 0) + 1
     summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
     print(f"{len(states)} agent worktrees ({summary})")
     cols = "repo\tworktree\tbranch\tverdict\tidle_days" + ("\tsize" if args.sizes else "")
     print(cols + "\tdetail")
-    for st in sorted(states, key=lambda s: (s.verdict != "removable", -s.idle_days)):
+    for st in states:
         size = ""
         if args.sizes:
-            b = du_bytes(st.tree.path)
+            b = sizes[st.tree.path]
             size = "\t" + (fmt(b) if b is not None else "?")
         print(
             f"{st.repo.name}\t{st.tree.path.name}\t{st.tree.branch or '(detached)'}\t"
             f"{st.verdict}\t{st.idle_days:.1f}{size}\t{st.detail}"
+        )
+    common = common_ignored_blockers(states)
+    if common:
+        print("held back most by: " + ", ".join(f"{rule} ({n})" for rule, n in common))
+        print(
+            "next: if those are generated files, declare them in "
+            f'{tilde(CONFIG_PATH)}: worktree_disposable = ["{common[0][0]}"]'
         )
     print(
         "next: `diskguard sweep --only worktrees --dry-run`; removable = clean, idle "
@@ -975,7 +1086,7 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
             except OSError as exc:
                 res.fail(f"cannot remove {art}: {exc}")
                 continue
-        res.removed += 1
+        res.take(art)
         if REGENERABLE[art.name]:
             res.notes.append(f"{'would remove' if dry_run else 'removed'} {art}")
     return res
@@ -1046,7 +1157,7 @@ def sweep_xcode(dry_run: bool) -> Result:
                 except OSError as exc:
                     res.fail(f"{d}: {exc}")
                     continue
-            res.removed += 1
+            res.take(d)
     if have("xcrun") and Path("/Applications/Xcode.app").exists():
         if dry_run:
             res.notes.append("would run: xcrun simctl delete unavailable")
@@ -1117,7 +1228,9 @@ def sweep_caches(dry_run: bool) -> Result:
             ),
         ]
     if have("uv"):
-        steps.append(("uv cache prune", ["uv", "cache", "prune"]))
+        # Above the cap also drop wheels that a download brings back (--ci).
+        big = cache_over_cap(tool_output_path(["uv", "cache", "dir"]), CFG.uv_cache_cap_gib)
+        steps.append(("uv cache prune", ["uv", "cache", "prune", *(["--ci"] if big else [])]))
     npm_cache = HOME / ".npm/_cacache"
     if have("npm") and cache_over_cap(npm_cache, CFG.npm_cache_cap_gib):
         steps.append(("npm cache", ["npm", "cache", "clean", "--force"]))
@@ -1151,11 +1264,178 @@ def sweep_caches(dry_run: bool) -> Result:
     return res
 
 
+# ---------------------------------------------------------------- models
+
+
+def _env_path(var: str, default: Path) -> Path:
+    value = os.environ.get(var)
+    return Path(value).expanduser() if value else default
+
+
+def hf_hub_dir() -> Path:
+    home = _env_path("HF_HOME", HOME / ".cache/huggingface")
+    return _env_path("HF_HUB_CACHE", home / "hub")
+
+
+def ollama_dir() -> Path:
+    return _env_path("OLLAMA_MODELS", HOME / ".ollama/models")
+
+
+@dataclasses.dataclass(frozen=True)
+class Model:
+    store: str  # huggingface | ollama | lmstudio | llama.cpp
+    name: str
+    bytes: int
+    last_used: float  # newest access or modification time of its weights
+    path: Path
+    remove: str
+
+
+def _weigh(files: Iterable[Path]) -> tuple[int, float]:
+    """Allocated bytes and newest access of files, following links to shared blobs
+    and counting each inode once."""
+    seen: dict[tuple[int, int], tuple[int, float]] = {}
+    for f in files:
+        with contextlib.suppress(OSError):
+            st = f.stat()
+            if stat.S_ISREG(st.st_mode):
+                seen[(st.st_dev, st.st_ino)] = (st.st_blocks * 512, max(st.st_atime, st.st_mtime))
+    return sum(b for b, _ in seen.values()), max((t for _, t in seen.values()), default=0.0)
+
+
+def _tree_files(root: Path) -> Iterator[Path]:
+    for folder, _, names in os.walk(root):
+        yield from (Path(folder) / name for name in names)
+
+
+def huggingface_models() -> Iterator[Model]:
+    for repo in sorted(hf_hub_dir().glob("*s--*")):
+        kind, _, rest = repo.name.partition("--")
+        if kind not in {"models", "datasets", "spaces"} or not repo.is_dir():
+            continue
+        size, used = _weigh(_tree_files(repo))
+        target = f"{kind[:-1]}/{rest.replace('--', '/')}"
+        yield Model("huggingface", target, size, used, repo, f"hf cache rm {target}")
+
+
+def ollama_models() -> Iterator[Model]:
+    root = ollama_dir()
+    manifests = root / "manifests"
+    for manifest in sorted(p for p in _tree_files(manifests) if not p.name.startswith(".")):
+        parts = manifest.relative_to(manifests).parts
+        if len(parts) < 4:
+            continue
+        try:
+            data = json.loads(manifest.read_text())
+            digests = [layer["digest"] for layer in [data["config"], *data["layers"]]]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f"warning: cannot read Ollama manifest {manifest}: {exc}")
+            continue
+        size, used = _weigh(root / "blobs" / d.replace(":", "-") for d in digests)
+        registry, *namespace, model, tag = parts
+        prefix = [] if registry == "registry.ollama.ai" else [registry]
+        prefix += [] if namespace == ["library"] else namespace
+        name = "/".join([*prefix, f"{model}:{tag}"])
+        yield Model("ollama", name, size, used, manifest, f"ollama rm {name}")
+
+
+def folder_models() -> Iterator[Model]:
+    """Stores that are plain files: LM Studio's <publisher>/<model>/ and llama.cpp."""
+    for root in (HOME / ".lmstudio/models", HOME / ".cache/lm-studio/models"):
+        for folder in sorted(p for p in root.glob("*/*") if p.is_dir()):
+            size, used = _weigh(_tree_files(folder))
+            name = str(folder.relative_to(root))
+            yield Model("lmstudio", name, size, used, folder, "delete it in LM Studio > My Models")
+    for root in (HOME / "Library/Caches/llama.cpp", HOME / ".cache/llama.cpp"):
+        for weights in sorted(root.glob("*.gguf")):
+            size, used = _weigh([weights])
+            remove = f"rm {shlex.quote(str(weights))}"
+            yield Model("llama.cpp", weights.name, size, used, weights, remove)
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    now = time.time()
+    found = [*huggingface_models(), *ollama_models(), *folder_models()]
+    matching = [m for m in found if age_days(m.last_used, now) >= args.idle_days]
+    models = sorted(
+        (m for m in matching if m.bytes >= args.min_mib * 1024**2), key=lambda m: -m.bytes
+    )
+    hidden = len(matching) - len(models)
+    if args.json:
+        emit_json(
+            "models",
+            hidden_below_min_size=hidden,
+            models=[
+                {
+                    **dataclasses.asdict(m),
+                    "last_used": dt.datetime.fromtimestamp(m.last_used).astimezone().isoformat(),
+                    "idle_days": round(age_days(m.last_used, now), 2),
+                }
+                for m in models
+            ],
+        )
+        return 0
+    note = (
+        f"; {hidden} below {args.min_mib:g} MiB hidden (--min-mib 0 shows them)" if hidden else ""
+    )
+    if not models:
+        idle_note = f" idle >= {args.idle_days:g}d" if args.idle_days else ""
+        print(f"0 local models{idle_note}{note}")
+        return 0
+    print(
+        f"{len(models)} local models, {fmt(sum(m.bytes for m in models))} "
+        f"(layers shared between models count once per model){note}"
+    )
+    print("store\tsize\tidle_days\tmodel\tremove")
+    for m in models:
+        idle = f"{age_days(m.last_used, now):.0f}"
+        print(f"{m.store}\t{fmt(m.bytes)}\t{idle}\t{m.name}\t{m.remove}")
+    print(
+        "next: diskguard never deletes models, because a fine-tune may exist nowhere else; "
+        "run the `remove` command of those you do not need"
+    )
+    return 0
+
+
+def partial_downloads() -> Iterator[Path]:
+    """Leftovers of interrupted model downloads. Neither store ever loads one."""
+    hub = hf_hub_dir()
+    yield from hub.glob("*--*/blobs/*.incomplete")
+    yield from (ollama_dir() / "blobs").glob("sha256-*-partial*")
+
+
+def sweep_partial_downloads(dry_run: bool) -> Result:
+    """Delete model downloads abandoned for partial_download_idle_days. The only
+    loss is the chance to resume, and an active download keeps its mtime fresh."""
+    res = Result("partial-downloads")
+    now = time.time()
+    for part in partial_downloads():
+        try:
+            idle = age_days(part.lstat().st_mtime, now)
+            if idle < CFG.partial_download_idle_days or open_paths_under(part):
+                res.skipped += 1
+                continue
+            if not dry_run:
+                part.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            res.fail(f"{part}: {exc}")
+            continue
+        res.take(part)
+        res.notes.append(f"{'would remove' if dry_run else 'removed'} {part}")
+    return res
+
+
+# ---------------------------------------------------------------- running sweeps
+
+
 SWEEPS = {
     "chrome": sweep_chrome_clones,
     "worktrees": sweep_agent_worktrees,
     "treehouse": sweep_treehouse,
     "artifacts": sweep_stale_artifacts,
+    "partials": sweep_partial_downloads,
     "xcode": sweep_xcode,
     "caches": sweep_caches,
 }
@@ -1185,20 +1465,130 @@ def sweep_lock(name: str) -> Iterator[bool]:
         yield True
 
 
+@dataclasses.dataclass(frozen=True)
+class SweepState:
+    """Outcome of the latest real run of one sweep, kept in state_dir/last/."""
+
+    finished: str
+    failures: list[str]
+    failing_runs: int  # consecutive runs with failures, this one included
+
+
+def last_run(name: str) -> SweepState | None:
+    try:
+        return SweepState(**json.loads((CFG.state_dir / "last" / f"{name}.json").read_text()))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _save_last_run(name: str, res: Result) -> None:
+    before = last_run(name)
+    streak = ((before.failing_runs if before else 0) + 1) if res.failures else 0
+    path = CFG.state_dir / "last" / f"{name}.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = path.with_suffix(".new")
+        state = SweepState(now_iso(), res.failures, streak)
+        fresh.write_text(json.dumps(dataclasses.asdict(state)))
+        fresh.replace(path)
+    except OSError as exc:  # a full disk must not stop the sweep that frees it
+        log(f"  warning: cannot record the run of {name}: {exc}")
+
+
 def run_sweep(name: str, dry_run: bool) -> Result:
     """Run one sweep. A crash becomes a failure, so it never stops the others."""
     with contextlib.nullcontext(True) if dry_run else sweep_lock(name) as acquired:
         if not acquired:
             return Result(name, notes=["already running in another process; skipped"])
+        before = free_bytes()
         try:
-            return SWEEPS[name](dry_run)
+            res = SWEEPS[name](dry_run)
         except Exception as exc:
-            return Result(name, failures=[f"{type(exc).__name__}: {exc}"])
+            res = Result(name, failures=[f"{type(exc).__name__}: {exc}"])
+        if dry_run:
+            res.bytes = sum(b or 0 for b in measure(res.targets).values())
+        else:
+            res.bytes = max(0, free_bytes() - before)
+            _save_last_run(name, res)
+        return res
+
+
+def history_path() -> Path:
+    return CFG.state_dir / "history.jsonl"
+
+
+def record_history(names: list[str], results: list[Result], before: int, after: int) -> None:
+    """Append one line per run that did or failed something. The Chrome sweep runs
+    288 times a day, so runs with nothing to say are left out."""
+    if not any(res.removed or res.failures for res in results):
+        return
+    entry = {
+        "finished": now_iso(),
+        "free_before": before,
+        "free_after": after,
+        "sweeps": {
+            name: {"removed": res.removed, "bytes": res.bytes, "failures": res.failures}
+            for name, res in zip(names, results, strict=True)
+        },
+    }
+    try:
+        path = history_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as fh:
+            fh.write(json.dumps(entry) + "\n")
+        rotate(path)
+    except OSError as exc:
+        log(f"  warning: cannot record history: {exc}")
+
+
+def read_history(since: dt.datetime) -> list[dict[str, Any]]:
+    """Recorded runs since a time, oldest first. History is a convenience, so a
+    line torn by a crash is skipped rather than fatal."""
+    runs = []
+    path = history_path()
+    for file in (path.with_name(path.name + ".1"), path):
+        with contextlib.suppress(FileNotFoundError):
+            for line in file.read_text().splitlines():
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    entry = json.loads(line)
+                    if dt.datetime.fromisoformat(entry["finished"]) >= since:
+                        runs.append(entry)
+    return runs
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    runs = read_history(dt.datetime.now().astimezone() - dt.timedelta(days=args.days))
+    totals: dict[str, dict[str, Any]] = {}
+    for entry in runs:
+        for name, sweep in entry["sweeps"].items():
+            row = totals.setdefault(name, {"runs": 0, "removed": 0, "bytes": 0, "failed_runs": 0})
+            row["runs"] += 1
+            row["removed"] += sweep["removed"]
+            row["bytes"] += sweep["bytes"]
+            row["failed_runs"] += bool(sweep["failures"])
+            row["last"] = entry["finished"]
+    if args.json:
+        emit_json("history", days=args.days, sweeps=totals, runs=runs)
+        return 0
+    if not runs:
+        print(f"0 sweeps removed or failed anything in the last {args.days:g} days")
+        return 0
+    freed = sum(row["bytes"] for row in totals.values())
+    print(f"{len(runs)} runs in {args.days:g} days, {fmt(freed)} reclaimed")
+    print("sweep\truns\tremoved\treclaimed\tfailed_runs\tlast")
+    for name, row in sorted(totals.items(), key=lambda kv: -kv[1]["bytes"]):
+        print(
+            f"{name}\t{row['runs']}\t{row['removed']}\t{fmt(row['bytes'])}\t"
+            f"{row['failed_runs']}\t{row['last']}"
+        )
+    print("next: `diskguard doctor` explains failures; runs that had nothing to do are not listed")
+    return 0
 
 
 def log_result(res: Result, *, dry_run: bool, verbose: bool) -> None:
     verb = "would remove" if dry_run else "removed"
-    log(f"sweep {res.name}: {verb} {res.removed}, skipped {res.skipped}")
+    size = f" ({fmt(res.bytes)} apparent)" if dry_run and res.targets else ""
+    log(f"sweep {res.name}: {verb} {res.removed}{size}, skipped {res.skipped}")
     for failure in res.failures:
         log(f"  FAILED {failure}")
     shown = res.notes if verbose else res.notes[:8]
@@ -1219,6 +1609,8 @@ def describe_change(before: int, after: int) -> str:
 def cmd_sweep(args: argparse.Namespace) -> int:
     if args.if_below is not None and free_bytes() >= args.if_below * GiB:
         log(f"sweep: {fmt(free_bytes())} free >= {args.if_below:g} GiB threshold; nothing to do")
+        if args.json:
+            emit_json("sweep", dry_run=args.dry_run, free_bytes=free_bytes(), sweeps={})
         return 0
     only = args.only.split(",") if args.only else list(CFG.sweeps)
     unknown = [o for o in only if o not in SWEEPS]
@@ -1239,6 +1631,15 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         log(f"free: {fmt(after)} (dry run, nothing removed)")
     else:
         log(describe_change(before, after))
+        record_history(only, results, before, after)
+    if args.json:
+        emit_json(
+            "sweep",
+            dry_run=args.dry_run,
+            free_bytes_before=before,
+            free_bytes=after,
+            sweeps=dict(zip(only, results, strict=True)),
+        )
     if not args.dry_run and not args.only and after < CFG.low_space_gib * GiB:
         notify("diskguard: low disk space", f"Only {fmt(after)} free after sweep.")
     return 1 if any(res.failures for res in results) else 0
@@ -1260,14 +1661,27 @@ class ArchiveRecord:
     state: str = "archived"  # archived | restored
 
 
+class ManifestError(Exception):
+    pass
+
+
 def read_manifest() -> list[ArchiveRecord]:
+    """Every recorded archive. A damaged line is an error, not a skip: it may be
+    the only local pointer to data that no longer exists on this machine."""
     if not CFG.manifest.exists():
         return []
-    return [
-        ArchiveRecord(**json.loads(line))
-        for line in CFG.manifest.read_text().splitlines()
-        if line.strip()
-    ]
+    records = []
+    for number, line in enumerate(CFG.manifest.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            records.append(ArchiveRecord(**json.loads(line)))
+        except (ValueError, TypeError) as exc:
+            raise ManifestError(
+                f"{CFG.manifest} line {number} is damaged: {exc}\n"
+                f"help: compare it with the copy at {CFG.remote_base}/_manifest.jsonl"
+            ) from None
+    return records
 
 
 def append_manifest(rec: ArchiveRecord) -> None:
@@ -1277,6 +1691,9 @@ def append_manifest(rec: ArchiveRecord) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     mirror_manifest()
+
+
+MIRROR_BACKOFF_S = 1.0
 
 
 def mirror_manifest(attempts: int = 3) -> None:
@@ -1292,7 +1709,7 @@ def mirror_manifest(attempts: int = 3) -> None:
         if r.returncode == 0:
             return
         err = r.stderr.strip()
-        time.sleep(2**attempt)
+        time.sleep(MIRROR_BACKOFF_S * 2**attempt)
     raise RuntimeError(f"manifest mirror to Drive failed: {err[:300]}")
 
 
@@ -1667,6 +2084,42 @@ def preflight_remote() -> None:
         )
 
 
+def _place(staged: Path, dest: Path) -> None:
+    """Move staged to dest on the same volume. Moving a directory to a new parent
+    needs write permission on the directory itself, which a restored one may lack."""
+    if dest.exists() or dest.is_symlink():
+        raise RuntimeError(f"{dest} appeared during the restore")
+    st = staged.lstat()
+    read_only = stat.S_ISDIR(st.st_mode) and not st.st_mode & stat.S_IWUSR
+    if read_only:
+        staged.chmod(stat.S_IMODE(st.st_mode) | stat.S_IWUSR)
+    staged.rename(dest)
+    if read_only:
+        dest.chmod(stat.S_IMODE(st.st_mode))
+
+
+def restore_archive(rec: ArchiveRecord, dest: Path) -> None:
+    """Extract into a staging folder beside dest and move the result into place only
+    once every byte matched the recorded MD5, so dest is never partial or corrupt."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".diskguard-restore-", dir=dest.parent))
+    try:
+        got = pump(
+            [["rclone", "cat", rec.remote]],
+            [["zstd", "-q", "-d", "--long=27", "-c"], ["tar", "-C", str(staging), "-xpf", "-"]],
+        )
+        if got.md5 != rec.md5:
+            raise RuntimeError(f"md5 {got.md5} != recorded {rec.md5}")
+        staged = staging / Path(rec.path).name
+        if not staged.exists() and not staged.is_symlink():
+            raise RuntimeError(f"the archive does not contain {staged.name}")
+        _place(staged, dest)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        if staging.exists():
+            log(f"restore: could not remove the partial copy at {staging}; delete it by hand")
+
+
 def cmd_restore(args: argparse.Namespace) -> int:
     target = canonical(Path(args.path))
     recs = [r for r in read_manifest() if Path(r.path) == target and r.state == "archived"]
@@ -1679,45 +2132,100 @@ def cmd_restore(args: argparse.Namespace) -> int:
     if dest.exists() or dest.is_symlink():
         print(f"error: {dest} exists; move it away or pass --to", file=sys.stderr)
         return 2
-    dest_parent.mkdir(parents=True, exist_ok=True)
-    log(f"restore: {rec.remote} -> {dest_parent / target.name}")
+    volume = next(p for p in (dest_parent, *dest_parent.parents) if p.exists())
+    if free_bytes(volume) < rec.source_bytes:
+        print(
+            f"error: {dest} needs {fmt(rec.source_bytes)} but {volume} has "
+            f"{fmt(free_bytes(volume))} free; free some space or pass --to another disk",
+            file=sys.stderr,
+        )
+        return 1
+    log(f"restore: {rec.remote} -> {dest}")
     try:
-        got = pump(
-            [["rclone", "cat", rec.remote]],
-            [["zstd", "-q", "-d", "--long=27", "-c"], ["tar", "-C", str(dest_parent), "-xf", "-"]],
-        )
-        error = "" if got.md5 == rec.md5 else f"md5 {got.md5} != recorded {rec.md5}"
-    except RuntimeError as exc:
-        error = str(exc)
-    if error:
-        log(
-            f"restore: FAILED {error}; "
-            f"partial output may exist at {dest_parent / target.name}, delete it and retry"
-        )
+        restore_archive(rec, dest)
+    except (RuntimeError, OSError) as exc:
+        log(f"restore: FAILED {exc}; nothing was written to {dest}")
         return 1
     log(f"restore: ok, md5 verified {rec.md5}")
     if rec.excludes:
         log(
-            f"restore: regenerate excluded dirs if needed ({', '.join(rec.excludes[:4])}...)"
-            " e.g. `uv sync`, `npm ci`"
+            f"restore: regenerate excluded dirs if needed ({', '.join(rec.excludes[:4])}"
+            f"{', ...' if len(rec.excludes) > 4 else ''}) e.g. `uv sync`, `npm ci`"
         )
     return 0
 
 
-def cmd_archives(_: argparse.Namespace) -> int:
-    recs = read_manifest()
+def verify_archives(recs: list[ArchiveRecord]) -> list[tuple[ArchiveRecord, str]]:
+    """Compare every record with what the remote holds now, using its server-side
+    checksums (one listing per host folder, no downloads). Returns the problems."""
+    by_base: dict[str, list[ArchiveRecord]] = {}
+    for rec in recs:
+        base, sep, _ = rec.remote.partition(f"/{rec.host}/")
+        by_base.setdefault(base + sep.rstrip("/"), []).append(rec)
+    problems = []
+    for base, group in by_base.items():
+        r = run(
+            ["rclone", "lsjson", "-R", "--files-only", "--hash", "--hash-type", "md5", base],
+            check=False,
+            timeout=1800,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"cannot list {base}: {r.stderr.strip()[-300:]}")
+        held = {
+            f"{base}/{i['Path']}": (i.get("Hashes", {}).get("md5"), i["Size"])
+            for i in json.loads(r.stdout)
+        }
+        for rec in group:
+            if rec.remote not in held:
+                problems.append((rec, "missing"))
+            elif held[rec.remote] != (rec.md5, rec.bytes):
+                problems.append((rec, "checksum or size differs"))
+    return problems
+
+
+def cmd_archives(args: argparse.Namespace) -> int:
+    recs = [r for r in read_manifest() if args.match.lower() in r.path.lower()]
+    recs.sort(key=lambda r: r.created)
+    problems: list[tuple[ArchiveRecord, str]] | None = None
+    if args.verify and recs:
+        if not have("rclone"):
+            print("error: --verify needs rclone (brew install rclone)", file=sys.stderr)
+            return 1
+        try:
+            problems = verify_archives(recs)
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"error: could not verify: {exc}", file=sys.stderr)
+            return 1
+    if args.json:
+        emit_json(
+            "archives",
+            archives=recs,
+            **(
+                {}
+                if problems is None
+                else {"problems": [{"remote": r.remote, "problem": p} for r, p in problems]}
+            ),
+        )
+        return 1 if problems else 0
     if not recs:
-        print("0 archives recorded")
+        print("0 archives recorded" + (f" matching {args.match!r}" if args.match else ""))
         return 0
-    total = sum(r.bytes for r in recs)
     print(
-        f"{len(recs)} archives, {fmt(total)} on Drive "
+        f"{len(recs)} archives, {fmt(sum(r.bytes for r in recs))} on {CFG.remote} "
         f"(from {fmt(sum(r.source_bytes for r in recs))} local)"
     )
+    if problems is not None:
+        print(f"verified {len(recs) - len(problems)}/{len(recs)} against the remote's MD5")
+        for rec, problem in problems:
+            print(f"PROBLEM\t{problem}\t{rec.remote}")
+        return 1 if problems else 0
+    shown = recs[-args.limit :] if args.limit else recs
+    if len(shown) < len(recs):
+        print(f"newest {len(shown)} of {len(recs)}; --limit 0 lists all, a word filters by path")
     print("path\tsize\tcreated")
-    for r in sorted(recs, key=lambda r: r.created):
-        print(f"{r.path.replace(str(HOME), '~')}\t{fmt(r.bytes)}\t{r.created}")
-    print("next: `diskguard restore <path>` to bring one back")
+    for r in shown:
+        print(f"{tilde(r.path)}\t{fmt(r.bytes)}\t{r.created}")
+    print("next: `diskguard restore <path>`, or `diskguard archives --verify` to check them all")
     return 0
 
 
@@ -1797,6 +2305,15 @@ def cold_candidates(repo_days: float, download_days: float) -> list[tuple[Path, 
 
 def cmd_candidates(args: argparse.Namespace) -> int:
     cands = cold_candidates(args.repo_days, args.download_days)
+    if args.json:
+        emit_json(
+            "candidates",
+            candidates=[
+                {"kind": kind, "path": path, "idle_days": round(idle, 1)}
+                for path, idle, kind in cands
+            ],
+        )
+        return 0
     if not cands:
         print("0 cold candidates")
         return 0
@@ -1857,9 +2374,17 @@ def known_spots() -> list[Spot]:
             HOME / ".gemini/tmp",
             "per-project chats/checkpoints; archive old project dirs",
         ),
-        Spot("ai", "Ollama models", HOME / ".ollama/models", "`ollama list`, `ollama rm <model>`"),
         Spot(
-            "ai", "Hugging Face cache", cache / "huggingface", "`hf cache scan` / `hf cache delete`"
+            "ai",
+            "Ollama models",
+            HOME / ".ollama/models",
+            "`diskguard models`; `ollama rm <model>`",
+        ),
+        Spot(
+            "ai",
+            "Hugging Face cache",
+            cache / "huggingface",
+            "`diskguard models`; `hf cache rm <repo>`",
         ),
         Spot("ai", "LM Studio models", HOME / ".lmstudio/models", "remove unused models in-app"),
         Spot(
@@ -1952,6 +2477,17 @@ def cmd_report(args: argparse.Namespace) -> int:
         else 0
     )
     total = sum(b for _, b, _ in rows if b)
+    if args.json:
+        emit_json(
+            "report",
+            free_bytes=free_bytes(),
+            chrome_clones=clones,
+            locations=[
+                {**dataclasses.asdict(sp), "bytes": b, "unmeasured": reason or None}
+                for sp, b, reason in rows
+            ],
+        )
+        return 0
     print(
         f"disk: {fmt(free_bytes())} free; {len(rows)} known locations hold {fmt(total)} "
         "(apparent size: APFS clones and sparse images can count more than once)"
@@ -1962,8 +2498,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     print("category\tsize\tlocation\tpath\thint")
     for sp, b, reason in rows:
         size = fmt(b) if b is not None else reason
-        path = str(sp.path).replace(str(HOME), "~")
-        print(f"{sp.category}\t{size}\t{sp.label}\t{path}\t{sp.hint}")
+        print(f"{sp.category}\t{size}\t{sp.label}\t{tilde(sp.path)}\t{sp.hint}")
     if clones:
         print(
             f"ai\t{clones} dirs\tleaked Chrome code-sign clones\t$TMPDIR/../X\t"
@@ -1973,32 +2508,176 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status(_: argparse.Namespace) -> int:
+def remote_configured() -> bool:
+    if not have("rclone"):
+        return False
+    r = run(["rclone", "listremotes"], check=False)
+    return f"{CFG.remote}:" in r.stdout.splitlines()
+
+
+def cmd_status(args: argparse.Namespace) -> int:
     free = free_bytes()
-    st = os.statvfs("/System/Volumes/Data")
+    st = os.statvfs(DATA_VOLUME)
     total = st.f_blocks * st.f_frsize
-    level = "LOW" if free < CFG.low_space_gib * GiB else "ok"
-    print(
-        f"disk: {fmt(free)} free of {fmt(total)} ({level}, alert below {CFG.low_space_gib:g} GiB)"
-    )
+    low = free < CFG.low_space_gib * GiB
     clones = sum(len(list(r.glob("code_sign_clone.*"))) for r in chrome_clone_roots())
-    print(f"chrome clones: {clones} leaked dirs")
     recs = read_manifest()
-    print(f"archives: {len(recs)} on {CFG.remote_base} ({fmt(sum(r.bytes for r in recs))})")
-    remote_ok = (
-        have("rclone")
-        and f"{CFG.remote}:" in run(["rclone", "listremotes"], check=False).stdout.splitlines()
+    archived = sum(r.bytes for r in recs)
+    remote_ok = remote_configured()
+    jobs = installed_jobs()
+    failing = {
+        name: state.failures
+        for name in CFG.sweeps
+        if (state := last_run(name)) is not None and state.failures
+    }
+    if getattr(args, "json", False):
+        emit_json(
+            "status",
+            version=__version__,
+            free_bytes=free,
+            total_bytes=total,
+            low=low,
+            low_space_bytes=int(CFG.low_space_gib * GiB),
+            chrome_clones=clones,
+            archives={"count": len(recs), "bytes": archived, "location": CFG.remote_base},
+            remote_configured=remote_ok,
+            config={"path": CONFIG_PATH, "loaded": CONFIG_PATH.exists()},
+            scan_roots=CFG.scan_roots,
+            jobs=jobs,
+            failing_sweeps=failing,
+        )
+        return 0
+    print(
+        f"disk: {fmt(free)} free of {fmt(total)} "
+        f"({'LOW' if low else 'ok'}, alert below {CFG.low_space_gib:g} GiB)"
     )
+    print(f"chrome clones: {clones} leaked dirs")
+    print(f"archives: {len(recs)} on {CFG.remote_base} ({fmt(archived)})")
     print(f"remote '{CFG.remote}': {'configured' if remote_ok else 'NOT configured'}")
     cfg_state = "loaded" if CONFIG_PATH.exists() else "defaults (no file)"
     print(
         f"config: {CONFIG_PATH} ({cfg_state}); scan roots: "
-        f"{', '.join(str(r).replace(str(HOME), '~') for r in CFG.scan_roots)}"
+        f"{', '.join(tilde(r) for r in CFG.scan_roots)}"
     )
-    agents = [p for p in (HOME / "Library/LaunchAgents").glob("com.diskguard.*.plist")]
-    print(f"launchd jobs: {len(agents)} installed")
+    print(f"schedule: {len(jobs)} jobs installed")
+    if failing:
+        print(f"failing sweeps: {', '.join(failing)}; run `diskguard doctor`")
     print("next: `diskguard report`, `diskguard worktrees`, `diskguard sweep --dry-run`")
     return 0
+
+
+@dataclasses.dataclass(frozen=True)
+class Check:
+    name: str
+    status: str  # ok | warn | fail
+    detail: str
+    fix: str = ""
+
+
+def check_config() -> Check:
+    if CONFIG_ERROR:
+        return Check("config", "fail", CONFIG_ERROR, f"edit {CONFIG_PATH}")
+    missing = [tilde(r) for r in CFG.scan_roots if not r.is_dir()]
+    if missing:
+        detail = f"scan roots do not exist: {', '.join(missing)}"
+        return Check("config", "warn", detail, f"set scan_roots in {CONFIG_PATH}")
+    return Check("config", "ok", f"scanning {', '.join(tilde(r) for r in CFG.scan_roots)}")
+
+
+def check_space() -> Check:
+    free = free_bytes()
+    detail = f"{fmt(free)} free, alert below {CFG.low_space_gib:g} GiB"
+    if free < CFG.low_space_gib * GiB:
+        return Check("space", "warn", detail, "`diskguard report`, then `diskguard sweep`")
+    return Check("space", "ok", detail)
+
+
+def check_in_use_detection() -> Check:
+    """Every deletion relies on seeing this very process and its open files."""
+    try:
+        cwds, files = process_cwds(), open_files(max_age=0)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        return Check("in-use detection", "fail", str(exc), "sweeps refuse to run without it")
+    return Check(
+        "in-use detection", "ok", f"{len(files)} open files, {len(cwds)} working directories"
+    )
+
+
+def check_schedule() -> Check:
+    installed = installed_jobs()
+    if not installed:
+        return Check("schedule", "warn", "no jobs installed", "`diskguard install`")
+    stale = stale_jobs()
+    if stale:
+        detail = f"out of date with this version or config: {', '.join(stale)}"
+        return Check("schedule", "warn", detail, "`diskguard install` rewrites them")
+    not_loaded = unloaded_jobs()
+    if not_loaded:
+        detail = f"installed but not running: {', '.join(not_loaded)}"
+        return Check("schedule", "fail", detail, "`diskguard install`")
+    newest = max((s.finished for n in CFG.sweeps if (s := last_run(n))), default="")
+    if not newest:
+        return Check("schedule", "ok", f"{len(installed)} jobs; no sweep recorded yet")
+    idle = age_days(dt.datetime.fromisoformat(newest).timestamp())
+    if idle > 2:
+        return Check(
+            "schedule", "fail", f"last sweep finished {idle:.0f} days ago", "`diskguard install`"
+        )
+    return Check("schedule", "ok", f"{len(installed)} jobs, last sweep {newest}")
+
+
+def check_sweeps() -> Iterator[Check]:
+    for name in CFG.sweeps:
+        state = last_run(name)
+        if state is None or not state.failures:
+            continue
+        more = f" (+{len(state.failures) - 1} more)" if len(state.failures) > 1 else ""
+        yield Check(
+            f"sweep {name}",
+            "fail" if state.failing_runs > 1 else "warn",
+            f"failed {state.failing_runs} run(s) in a row: {state.failures[0]}{more}",
+            f"`diskguard sweep --only {name} --dry-run`; log in {tilde(CFG.log_dir)}",
+        )
+
+
+def check_archives() -> Check:
+    try:
+        recs = read_manifest()
+    except ManifestError as exc:
+        detail, _, fix = str(exc).partition("\nhelp: ")
+        return Check("archives", "fail", detail, fix)
+    missing = [t for t in ("rclone", "zstd", "tar") if not have(t)]
+    ready = not missing and remote_configured()
+    if ready:
+        return Check("archives", "ok", f"{len(recs)} recorded; `diskguard archives --verify`")
+    problem = (
+        f"missing {', '.join(missing)}" if missing else f"no rclone remote named {CFG.remote!r}"
+    )
+    # Never having archived is a choice; being unable to restore is a problem.
+    return Check(
+        "archives",
+        "warn" if recs else "ok",
+        f"{len(recs)} recorded; archive and restore unavailable: {problem}",
+        "see Archiving in the README",
+    )
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    checks = [check_config(), check_space(), check_in_use_detection(), check_schedule()]
+    checks += [*check_sweeps(), check_archives()]
+    counts = collections.Counter(c.status for c in checks)
+    healthy = not counts["fail"]
+    if args.json:
+        emit_json("doctor", version=__version__, healthy=healthy, checks=checks)
+        return 0 if healthy else 1
+    print(
+        f"diskguard {__version__}: {'healthy' if healthy else 'NOT healthy'} "
+        f"({counts['ok']} ok, {counts['warn']} warn, {counts['fail']} fail)"
+    )
+    print("status\tcheck\tdetail\tfix")
+    for c in checks:
+        print(f"{c.status}\t{c.name}\t{c.detail}\t{c.fix if c.status != 'ok' else ''}")
+    return 0 if healthy else 1
 
 
 CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults shown.
@@ -2009,14 +2688,19 @@ CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults 
 # artifact_idle_days = 21           # .venv/node_modules/target idle this long are removed
 # derived_data_idle_days = 21
 # chrome_clone_min_age_min = 10
-# npm_cache_cap_gib = 8
+# partial_download_idle_days = 3    # abandoned Hugging Face and Ollama downloads
+# uv_cache_cap_gib = 30             # above it, also drop wheels that can be downloaded again
+# npm_cache_cap_gib = 8             # above this cap and the next two, clear the cache
 # pip_cache_cap_gib = 5
 # go_cache_cap_gib = 5
 # docker_build_cache_until = "168h"
 # docker_image_until = "336h"
 # scan_roots = ["~/github"]         # where your repos live (searched two levels deep)
 # agent_worktree_markers = ["/.claude/worktrees/", "/.codex/worktrees/", "/.worktrees/"]
-# sweeps = ["chrome", "worktrees", "treehouse", "artifacts", "xcode", "caches"]
+# Gitignored output that is safe to lose with an idle agent worktree, as
+# "[<repo>:]<path from the worktree root>". `diskguard worktrees` suggests entries.
+# worktree_disposable = ["myrepo:public/data", "build"]
+# sweeps = ["chrome", "worktrees", "treehouse", "artifacts", "partials", "xcode", "caches"]
 """
 
 
@@ -2075,6 +2759,7 @@ def launchd_jobs() -> dict[str, dict[str, object]]:
     # from a launchd job: Background+LowPriorityIO did not finish in 4 minutes,
     # Standard took 63 s, Interactive took 2.3 s, so anything throttled lets the
     # sweep fall behind the leak. Nice 10 keeps CPU polite.
+    # stdout is dropped because every line of it is already in diskguard.log.
     base = {
         "EnvironmentVariables": {"PATH": LAUNCHD_PATH, "HOME": str(HOME)},
         "ProcessType": "Interactive",
@@ -2085,38 +2770,68 @@ def launchd_jobs() -> dict[str, dict[str, object]]:
             **base,
             "ProgramArguments": [*program, "sweep", "--only", "chrome"],
             "StartInterval": 300,
-            "StandardOutPath": str(CFG.log_dir / "chrome.out"),
+            "StandardOutPath": "/dev/null",
             "StandardErrorPath": str(CFG.log_dir / "chrome.err"),
         },
         "com.diskguard.daily": {
             **base,
             "ProgramArguments": [*program, "sweep"],
             "StartCalendarInterval": {"Hour": 3, "Minute": 30},
-            "StandardOutPath": str(CFG.log_dir / "daily.out"),
+            "StandardOutPath": "/dev/null",
             "StandardErrorPath": str(CFG.log_dir / "daily.err"),
         },
         "com.diskguard.watch": {
             **base,
             "ProgramArguments": [*program, "sweep", "--if-below", f"{CFG.low_space_gib:g}"],
             "StartInterval": 3600,
-            "StandardOutPath": str(CFG.log_dir / "watch.out"),
+            "StandardOutPath": "/dev/null",
             "StandardErrorPath": str(CFG.log_dir / "watch.err"),
         },
     }
+
+
+def expected_plists() -> dict[str, dict[str, object]]:
+    return {label: {"Label": label, **job} for label, job in launchd_jobs().items()}
+
+
+def installed_jobs() -> list[str]:
+    return sorted(p.stem for p in LAUNCH_AGENTS.glob("com.diskguard.*.plist"))
+
+
+def stale_jobs() -> list[str]:
+    """Jobs whose file is missing or differs from what install would write now."""
+    stale = []
+    for label, job in expected_plists().items():
+        try:
+            current = plistlib.loads((LAUNCH_AGENTS / f"{label}.plist").read_bytes())
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            current = None
+        if current != job:
+            stale.append(label)
+    return stale
+
+
+def unloaded_jobs() -> list[str]:
+    domain = f"gui/{os.getuid()}"
+    return [
+        label
+        for label in expected_plists()
+        if run(["launchctl", "print", f"{domain}/{label}"], check=False).returncode != 0
+    ]
 
 
 def cmd_install(args: argparse.Namespace) -> int:
     CFG.log_dir.mkdir(parents=True, exist_ok=True)
     LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
     domain = f"gui/{os.getuid()}"
-    for label, job in launchd_jobs().items():
+    for label, job in expected_plists().items():
         plist = LAUNCH_AGENTS / f"{label}.plist"
         run(["launchctl", "bootout", f"{domain}/{label}"], check=False)
         if args.uninstall:
             plist.unlink(missing_ok=True)
             print(f"removed {label}")
             continue
-        plist.write_bytes(plistlib.dumps({"Label": label, **job}))
+        plist.write_bytes(plistlib.dumps(job))
         r = run(["launchctl", "bootstrap", domain, str(plist)], check=False)
         if r.returncode != 0:
             print(f"error: launchctl bootstrap {label}: {r.stderr.strip()}", file=sys.stderr)
@@ -2140,12 +2855,21 @@ def _nonneg_float(raw: str) -> float:
     return value
 
 
+def _count(raw: str) -> int:
+    if not raw.isdecimal():
+        raise argparse.ArgumentTypeError(f"expected a whole number >= 0, got {raw!r}")
+    return int(raw)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="diskguard", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    p.add_argument("--version", action="version", version=f"diskguard {__version__}")
+    as_json = argparse.ArgumentParser(add_help=False)
+    as_json.add_argument("--json", action="store_true", help="print one JSON document")
     sub = p.add_subparsers(dest="cmd")
-    s = sub.add_parser("sweep", help="reclaim regenerable space")
+    s = sub.add_parser("sweep", parents=[as_json], help="reclaim regenerable space")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--only", help=f"comma list of: {','.join(SWEEPS)}")
     s.add_argument("--verbose", action="store_true")
@@ -2156,14 +2880,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="do nothing unless free space is below GIB",
     )
     s.set_defaults(func=cmd_sweep)
-    rp = sub.add_parser("report", help="where the space is, by category, with how to reclaim it")
+    rp = sub.add_parser(
+        "report", parents=[as_json], help="where the space is, by category, with how to reclaim it"
+    )
     rp.add_argument("--category", choices=["ai", "dev-cache", "vm", "user"])
     rp.add_argument("--min-mib", type=_nonneg_float, default=100, help="hide smaller locations")
     rp.add_argument(
         "--timeout", type=_nonneg_float, default=120, help="per-location sizing timeout (s)"
     )
     rp.set_defaults(func=cmd_report)
-    w = sub.add_parser("worktrees", help="list AI-agent worktrees and whether each is removable")
+    w = sub.add_parser(
+        "worktrees", parents=[as_json], help="list AI-agent worktrees and whether each is removable"
+    )
     w.add_argument("--sizes", action="store_true", help="also size each worktree (slower)")
     w.set_defaults(func=cmd_worktrees)
     cf = sub.add_parser("config", help="show effective configuration")
@@ -2183,12 +2911,30 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("path")
     r.add_argument("--to", help="restore under this directory instead of the original parent")
     r.set_defaults(func=cmd_restore)
-    sub.add_parser("archives", help="list archived paths").set_defaults(func=cmd_archives)
-    c = sub.add_parser("candidates", help="list cold repos and old downloads")
+    al = sub.add_parser("archives", parents=[as_json], help="list or verify archived paths")
+    al.add_argument("match", nargs="?", default="", help="only paths containing this text")
+    al.add_argument("--limit", type=_count, default=50, help="newest N in the listing; 0 for all")
+    al.add_argument(
+        "--verify", action="store_true", help="check each against the remote's MD5; 1 on a problem"
+    )
+    al.set_defaults(func=cmd_archives)
+    m = sub.add_parser("models", parents=[as_json], help="list local model weights")
+    m.add_argument("--idle-days", type=_nonneg_float, default=0, help="only models unused so long")
+    m.add_argument("--min-mib", type=_nonneg_float, default=1, help="hide smaller entries")
+    m.set_defaults(func=cmd_models)
+    h = sub.add_parser("history", parents=[as_json], help="what past sweeps reclaimed")
+    h.add_argument("--days", type=_nonneg_float, default=30)
+    h.set_defaults(func=cmd_history)
+    d = sub.add_parser(
+        "doctor", parents=[as_json], help="check diskguard itself; exits 1 if unhealthy"
+    )
+    d.set_defaults(func=cmd_doctor)
+    c = sub.add_parser("candidates", parents=[as_json], help="list cold repos and old downloads")
     c.add_argument("--repo-days", type=_nonneg_float, default=90)
     c.add_argument("--download-days", type=_nonneg_float, default=60)
     c.set_defaults(func=cmd_candidates)
-    sub.add_parser("status", help="disk status (default)").set_defaults(func=cmd_status)
+    st = sub.add_parser("status", parents=[as_json], help="disk status (default)")
+    st.set_defaults(func=cmd_status)
     i = sub.add_parser("install", help="install (or --uninstall) the launchd schedule")
     i.add_argument("--uninstall", action="store_true")
     i.set_defaults(func=cmd_install)
@@ -2196,19 +2942,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _JSON_MODE
     args = build_parser().parse_args(argv)
+    _JSON_MODE = getattr(args, "json", False)
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")  # file names may not be valid text
-    rotate_logs()
-    if CONFIG_ERROR and args.cmd != "config":
+    if CONFIG_ERROR and args.cmd not in ("config", "doctor"):
         print(f"error: invalid config: {CONFIG_ERROR}", file=sys.stderr)
         print(
             f"help: fix {CONFIG_PATH} (see `diskguard config --init` for the format)",
             file=sys.stderr,
         )
         return 2
-    return args.func(args) if args.cmd else cmd_status(args)
+    rotate_logs()
+    try:
+        return args.func(args) if args.cmd else cmd_status(args)
+    except ManifestError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:  # `diskguard report | head`
+        sys.stdout = open(os.devnull, "w")  # noqa: SIM115 - the interpreter flushes it at exit
+        return 0
 
 
 if __name__ == "__main__":

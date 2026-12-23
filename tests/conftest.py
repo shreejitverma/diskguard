@@ -40,6 +40,10 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(dg, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(dg, "notify", lambda *a: None)
     monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
+    monkeypatch.setattr(dg, "MIRROR_BACKOFF_S", 0.0)
+    monkeypatch.setattr(dg, "LAUNCH_AGENTS", home / "Library/LaunchAgents")
+    for var in ("HF_HOME", "HF_HUB_CACHE", "OLLAMA_MODELS"):
+        monkeypatch.delenv(var, raising=False)
     return home
 
 

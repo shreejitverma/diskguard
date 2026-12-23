@@ -13,6 +13,10 @@ Other commands read only small local files needed to decide what is safe to clea
 - git metadata and `.git` worktree pointer files (directly and through `git`);
 - launchd jobs, systemd units and cron tables, your own and the system's, to keep the worktrees and the files of projects that a scheduled job uses;
 - the list of running processes with their command lines, working directories and open file names, never the contents;
+- on macOS, also the environment variables of running processes, which `ps` prints together, to recognise programs started from a virtualenv.
+  Environments can hold secrets, so diskguard keeps only the value of `__PYVENV_LAUNCHER__`, along with any variables `ps` happens to print after it on the same line.
+  It holds them in memory only, to compare them with the folders it checks, and discards the rest at once.
+  It never logs, stores or sends any of it, and its error messages never include it;
 - Ollama's model manifests, for `diskguard models`;
 - `~/.claude/settings.json`, for a cleanup hint in `diskguard report`.
 

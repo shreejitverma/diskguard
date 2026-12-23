@@ -26,7 +26,7 @@ Nothing is sent anywhere else.
 ## Google user data
 
 When you connect Google Drive, the OAuth sign-in is performed by rclone, and the resulting token is stored only on your computer in `~/.config/rclone/rclone.conf`.
-diskguard uses that access solely to check that the remote is reachable (which reads your Drive storage quota), to upload, list with MD5 checksums, download, and delete the archive files it created in your Drive, and to upload a copy of its archive manifest there.
+diskguard uses that access solely to check that the remote is reachable (which reads your Drive storage quota), to upload, list with MD5 checksums, download, and delete the archive files it created in your Drive, and to read and update the copy of its archive manifest there.
 It touches Drive only when you run `diskguard archive`, `diskguard restore`, `diskguard archives --verify`, or `diskguard doctor` once you have archives (it lists the archive folder to check the sign-in); the scheduled jobs installed by `diskguard install` only sweep local files and never contact Drive.
 The authors of diskguard never receive, store, or share your Google data or tokens, and the data is not used for advertising, profiling, or any purpose other than the archive and restore features you run.
 You can revoke access at any time at https://myaccount.google.com/permissions and by deleting the remote from `rclone.conf`.

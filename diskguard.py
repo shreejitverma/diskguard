@@ -17,7 +17,8 @@ Act:
   restore     Bring an archive back, MD5-verified before it appears.
   install     Schedule sweeps.
 
-Read-only commands and `sweep` take --json for a stable machine-readable form.
+Read-only commands except `config`, and `sweep`, take --json for a stable
+machine-readable form.
 """
 
 from __future__ import annotations

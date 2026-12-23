@@ -11,7 +11,7 @@ $ diskguard report --category ai
 disk: 196.2 GiB free; 9 known locations hold 82.3 GiB (apparent size: ...)
 category  size      location                        path                hint
 ai        46.7 GiB  treehouse worktree pools        ~/.treehouse        `diskguard sweep --only treehouse`
-ai        10.2 GiB  Ollama models                   ~/.ollama/models    `ollama list`, `ollama rm <model>`
+ai        10.2 GiB  Ollama models                   ~/.ollama/models    `diskguard models`; `ollama rm <model>`
 ai        7.8 GiB   Gemini CLI temp and chats       ~/.gemini/tmp       per-project chats/checkpoints
 ai        7.1 GiB   Claude Code transcripts         ~/.claude/projects  deleted after cleanupPeriodDays=30 (default)
 ai        217 dirs  leaked Chrome code-sign clones  $TMPDIR/../X        `diskguard sweep --only chrome`
@@ -92,6 +92,8 @@ diskguard doctor --json || echo "needs attention"
 Sizes are in bytes, ages in days, and times in ISO 8601.
 Within one `schema_version`, keys are added but never renamed or removed.
 When a check cannot run, the exit code is 1 and the document has the reason in `errors`; its other keys may then be empty or missing.
+`sweep` reports it in the `failures` of each entry under `sweeps` instead, and `doctor` in `checks`.
+Wrong usage or an invalid configuration exits 2 with a message on stderr and no document, except that `doctor` reports an invalid configuration as a failed check and exits 1.
 
 [`skills/diskguard/SKILL.md`](skills/diskguard/SKILL.md) teaches an agent to look first, ask before deleting, and never force past a verdict.
 Copy the folder to `~/.claude/skills/` or wherever your agent loads skills from.
@@ -136,7 +138,7 @@ When in doubt, diskguard keeps the data and says why.
 - **In-use checks** read every process you can see (`lsof` on macOS, `/proc` on Linux). If that fails, the sweep fails; it never assumes that nothing is in use.
   On macOS, paths are compared as they are stored on disk and job and command texts in any letter case, so `~/projects` in your config protects what runs in `~/Projects`.
   A folder that cannot be located on disk, or whose name the process list does not print reliably (control characters, and on macOS some emoji), is kept.
-  In a container or WSL, outside processes are invisible, so every sweep, dry runs included, refuses to run there unless you set `allow_container = true`.
+  In a container or WSL, outside processes are invisible, so every sweep and `archive`, dry runs included, refuse to run there unless you set `allow_container = true`.
   Processes of other users are invisible to an unprivileged user, so do not point `scan_roots` at folders that other accounts work in.
 - **Failures are loud.** A step that fails makes the run exit 1, shows in `diskguard status`, and when it repeats, sends a desktop notification and turns `diskguard doctor` unhealthy.
   `doctor` also notices jobs that stopped running, one sweep at a time.
@@ -203,7 +205,7 @@ Unknown keys, wrong types and relative paths are errors, never silently ignored,
 | `low_space_gib` | 80 | notification and `--if-below` threshold |
 | `partial_download_idle_days` | 3 | idle threshold for abandoned model downloads |
 | `worktree_disposable` | none | ignored output that is safe to lose; see below |
-| `allow_container` | false | sweep inside a container or WSL |
+| `allow_container` | false | sweep and archive inside a container or WSL |
 | `scan_roots` | existing of `~/github`, `~/code`, `~/src`, `~/projects`, `~/dev`, `~/Developer`, `~/repos` | where repos live (two levels deep) |
 | `agent_worktree_markers` | see Safety model | path fragments that identify agent worktrees |
 | `worktree_idle_days`, `artifact_idle_days`, `derived_data_idle_days` | 3, 21, 21 | idle thresholds |
@@ -230,6 +232,7 @@ It applies only to files that git ignores in agent worktrees, never to tracked o
 Rules come only from your own config; a repository cannot declare its files disposable.
 
 Environment overrides: `DISKGUARD_REMOTE`, `DISKGUARD_REMOTE_ROOT`, `DISKGUARD_STATE`, `DISKGUARD_LOW_SPACE_GIB`.
+`diskguard install` copies these and `DISKGUARD_CONFIG` into the scheduled jobs, so run it again after changing one.
 
 ## Limits
 

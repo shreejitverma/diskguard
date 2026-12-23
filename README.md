@@ -56,7 +56,7 @@ Look (read-only):
 ```sh
 diskguard status                   # free space, schedule, archives, failing sweeps; the default
 diskguard report [--category ai|dev-cache|vm|user]   # where the space is, and how to reclaim it
-diskguard worktrees [--sizes]      # every git worktree, and what keeps an agent's from being removed
+diskguard worktrees [--sizes]      # agent worktrees and what keeps each from being removed; where others are
 diskguard models [--idle-days N]   # local model weights by size and last use
 diskguard candidates               # repos idle >= 90 days, downloads unused >= 60 days
 diskguard archives [--verify]      # what is archived; --verify checks every MD5 on the remote
@@ -104,7 +104,7 @@ Nothing is deleted unless it is reproducible or verified elsewhere.
 When in doubt, diskguard keeps the data and says why.
 
 - **Agent worktrees** are removed only when all of these hold:
-  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so hand-made worktrees are never touched, only listed by `diskguard worktrees` and sized by `diskguard report`;
+  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so no sweep removes a hand-made worktree: `diskguard worktrees` lists it, `diskguard report` sizes it, and only the artifact rule below applies inside it;
   - it is unlocked, no process works in it, has a file in it open or names it on its command line, and no launchd job, systemd unit or cron table names it;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
   - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
@@ -219,11 +219,14 @@ After changing `low_space_gib`, run `diskguard install` again, because the hourl
 
 ### Worktrees in other folders
 
-If your agents keep worktrees somewhere else, such as `~/github/mysite-wt/`, `diskguard worktrees` lists the folder but no sweep touches it.
-To have it swept by the same rules, add the absolute path that the last line of `diskguard worktrees` suggests to `agent_worktree_markers`.
+If your agents keep worktrees somewhere else, such as `~/github/mysite-wt/`, `diskguard worktrees` lists the folder but no sweep removes the worktrees in it.
+Idle dependency folders and caches inside them still go after `artifact_idle_days`, as in any checkout.
+To have the folder swept by the same rules as the agent folders, add the absolute path that the last line of `diskguard worktrees` suggests to `agent_worktree_markers`.
 The key is a list of text to find in the worktree's absolute path, so `~` never matches.
 No path is suggested for a folder that holds any directory besides worktrees, because that may be a repository whose own worktrees the entry would claim.
 Setting the key replaces the default list, so start from the line that `diskguard config --init` writes.
+
+Worktrees in the treehouse (`~/.treehouse`) and no-mistakes (`~/.no-mistakes/worktrees`) pools are left out of the list; `diskguard report` shows each pool as one location.
 
 ### Project output in worktrees
 

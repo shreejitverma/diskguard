@@ -4,7 +4,7 @@
 Look (read-only):
   status      Free space, schedule and archive summary (default).
   report      Where the space is: AI workspace, dev caches, VMs, user data.
-  worktrees   Every AI-agent git worktree and whether it is safe to remove.
+  worktrees   AI-agent git worktrees and whether each is safe to remove; where others are.
   models      Local model weights by store, size and last use.
   candidates  Cold repos and downloads worth archiving.
   history     What scheduled and manual sweeps reclaimed.
@@ -1239,11 +1239,16 @@ def print_other_worktrees(
     linked: list[tuple[Path, Worktree]],
     sizes: dict[Path, int | None],
 ) -> None:
-    """Worktrees that no sweep touches, because nothing says an agent made them."""
+    """Worktrees that no sweep removes, because nothing says an agent made them. The
+    artifact sweep still applies inside them, as in any checkout."""
     if not others:
         return
     count = sum(len(o.paths) for o in others)
-    print(f"{count} other worktrees, never swept because they are outside the agent folders")
+    print(
+        f"{count} other worktrees, which no sweep removes because they are outside the agent "
+        "folders; dependency folders and caches in them still go after "
+        f"{CFG.artifact_idle_days:g} idle days"
+    )
     print("repo\tworktrees\tfolder" + ("\tsize" if sizes else ""))
     for o in others:
         size = ""
@@ -3185,7 +3190,7 @@ def worktree_spots(res: Result) -> list[tuple[Spot, tuple[Path, ...]]]:
                 "ai",
                 f"worktrees of {tilde(f.repo)} ({len(f.paths)})",
                 f.folder,
-                "never swept; `git worktree remove` the finished ones",
+                "no sweep removes these; `git worktree remove` the finished ones",
             ),
             f.paths,
         )
@@ -3862,7 +3867,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rp.set_defaults(func=cmd_report)
     w = sub.add_parser(
-        "worktrees", parents=[as_json], help="list AI-agent worktrees and whether each is removable"
+        "worktrees",
+        parents=[as_json],
+        help="list AI-agent worktrees and whether each is removable, and where others are",
     )
     w.add_argument("--sizes", action="store_true", help="also size each worktree (slower)")
     w.set_defaults(func=cmd_worktrees)

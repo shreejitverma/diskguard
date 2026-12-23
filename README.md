@@ -219,7 +219,9 @@ After changing `low_space_gib`, run `diskguard install` again, because the hourl
 ### Worktrees in other folders
 
 If your agents keep worktrees somewhere else, such as `~/github/mysite-wt/`, `diskguard worktrees` lists the folder but no sweep touches it.
-To have it swept by the same rules, add it to `agent_worktree_markers`, a list of text to find in the worktree's path.
+To have it swept by the same rules, add the absolute path that the last line of `diskguard worktrees` suggests to `agent_worktree_markers`.
+The key is a list of text to find in the worktree's absolute path, so `~` never matches.
+No path is suggested for a folder that holds any directory besides worktrees, because that may be a repository whose own worktrees the entry would claim.
 Setting the key replaces the default list, so start from the line that `diskguard config --init` writes.
 
 ### Project output in worktrees

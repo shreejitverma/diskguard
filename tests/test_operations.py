@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -193,11 +194,7 @@ def test_worktrees_outside_the_agent_folders_are_listed_and_never_swept(
 
     report = run_json(capsys, "report", "--category", "ai", "--min-mib", "0")
     rows = {r["path"]: r for r in report["locations"] if r["label"].startswith("worktrees of")}
-    assert set(rows) == {
-        str(env / "github/r-wt"),
-        str(env / "github"),
-        str(repo / ".claude/worktrees"),
-    }
+    assert set(rows) == {str(env / "github/r-wt"), str(env / "github")}
     assert rows[str(env / "github/r-wt")]["bytes"] >= 300_000
 
     assert dg.main(["sweep", "--only", "worktrees"]) == 0
@@ -228,6 +225,147 @@ def test_a_worktree_that_cannot_be_sized_is_counted_not_taken_as_empty(
     assert row["bytes"] > 0 and row["unmeasured"] == "1 of 2: >1s to size"
     assert dg.main(["report", "--category", "ai", "--min-mib", "0"]) == 0
     assert "(1 of 2: >1s to size)" in capsys.readouterr().out
+
+
+def add_detached(repo: Path, wt: Path) -> Path:
+    git("worktree", "add", "-q", "--detach", str(wt), cwd=repo)
+    backdate_worktree(wt)
+    return wt
+
+
+def test_a_folder_with_nothing_measured_has_no_size(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github/r")
+    add_detached(repo, env / "github/r-wt/slow")
+    monkeypatch.setattr(dg, "_du_measure", lambda path, timeout=120: (None, ">1s to size"))
+    (other,) = run_json(capsys, "worktrees", "--sizes")["other_worktrees"]
+    assert (other["bytes"], other["unsized"]) == (None, 1)
+    assert dg.main(["worktrees", "--sizes"]) == 0
+    (row,) = [r for r in capsys.readouterr().out.splitlines() if "github/r-wt\t" in r]
+    assert row.split("\t")[-1] == "1 not sized"
+
+
+@pytest.mark.parametrize("neighbour", ["other", "org/other", "other.git", "scan root", "unlisted"])
+def test_no_marker_is_suggested_for_a_folder_that_may_hold_repositories(
+    env: Path,
+    neighbour: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Following the hint would let a sweep take hand-made worktrees of that folder."""
+    folder = env / "work"
+    add_detached(make_repo(env / "github/r"), folder / "r-fix")
+    assert dg.main(["worktrees"]) == 0
+    assert f'"{folder}/"' in capsys.readouterr().out
+
+    if neighbour == "scan root":
+        roots = (env / "github", folder / "r-fix/src")
+        monkeypatch.setattr(dg, "CFG", dataclasses.replace(dg.CFG, scan_roots=roots))
+    elif neighbour == "unlisted":
+        if os.geteuid() == 0:
+            pytest.skip("root can read everything")
+        folder.chmod(0o311)
+    elif neighbour == "other.git":
+        git("init", "-q", "--bare", str(folder / neighbour), cwd=env)
+    else:
+        make_repo(folder / neighbour)
+    try:
+        dg.main(["worktrees"])
+    finally:
+        folder.chmod(0o755)
+    out = capsys.readouterr().out
+    assert "1 other worktrees" in out and "agent_worktree_markers" not in out
+
+
+def test_no_marker_is_suggested_for_a_folder_that_is_a_worktree_itself(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github/r")
+    outer = add_detached(repo, env / "work")
+    add_detached(repo, outer / "inner")
+    assert dg.main(["worktrees"]) == 0
+    out = capsys.readouterr().out
+    assert "2 other worktrees" in out and "agent_worktree_markers" not in out
+
+
+def test_no_marker_is_suggested_for_a_scan_root_reached_by_a_link(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """git prints the real path of a worktree, the scan the path in the config."""
+    (env / "code").symlink_to(env / "github")
+    monkeypatch.setattr(dg, "CFG", dataclasses.replace(dg.CFG, scan_roots=(env / "code",)))
+    repo = make_repo(env / "github/r")
+    add_detached(repo, env / "github/r-fix")
+    assert dg.main(["worktrees"]) == 0
+    assert "agent_worktree_markers" not in capsys.readouterr().out
+    add_detached(repo, env / "github/r-wt/a")
+    assert dg.main(["worktrees"]) == 0
+    assert f'"{env / "github/r-wt"}/"' in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_an_unreadable_worktree_stops_neither_the_sweep_nor_the_lists(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github/r")
+    hidden = add_detached(repo, env / "closed/hand-made")
+    hidden_agent = add_detached(repo, env / "shut/.claude/worktrees/w")
+    beside = add_detached(repo, env / "github/r-wt/a")
+    agent = add_worktree(repo, "agent")
+    backdate_worktree(agent)
+    closed = (env / "closed", env / "shut")
+    for folder in closed:
+        folder.chmod(0)
+    try:
+        doc = run_json(capsys, "worktrees")
+        assert {w["path"]: w["verdict"] for w in doc["worktrees"]} == {
+            str(agent): "removable",
+            str(hidden_agent): "unsafe",
+        }
+        assert [o["paths"] for o in doc["other_worktrees"]] == [[str(beside)]]
+        assert [n for n in doc["notes"] if str(hidden) in n]
+
+        report = run_json(capsys, "report", "--category", "ai", "--min-mib", "0")
+        assert str(beside.parent) in [r["path"] for r in report["locations"]]
+        assert [n for n in report["notes"] if str(hidden) in n]
+
+        res = dg.sweep_agent_worktrees(dry_run=True)
+        assert (res.targets, res.failures) == ([agent], [])
+        assert [n for n in res.notes if str(hidden_agent) in n and "cannot inspect" in n]
+        assert not [n for n in res.notes if str(hidden) in n]
+    finally:
+        for folder in closed:
+            folder.chmod(0o755)
+
+
+def test_report_keeps_same_named_repos_that_share_a_folder_apart(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for org in ("x", "y"):
+        add_detached(make_repo(env / "github" / org / "api"), env / "wt" / org)
+    report = run_json(capsys, "report", "--category", "ai", "--min-mib", "0")
+    rows = [r for r in report["locations"] if r["path"] == str(env / "wt")]
+    assert len({r["label"] for r in rows}) == 2
+    assert all(r["bytes"] > 0 for r in rows)
+
+    assert dg.main(["worktrees"]) == 0
+    out = capsys.readouterr().out
+    assert "~/github/x/api\t" in out and "~/github/y/api\t" in out
+
+
+def test_overlapping_scan_roots_count_each_worktree_once(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (env / "link").symlink_to(env / "github/org")
+    roots = (env / "github", env / "github/org", env / "link")
+    monkeypatch.setattr(dg, "CFG", dataclasses.replace(dg.CFG, scan_roots=roots))
+    repo = make_repo(env / "github/org/a")
+    beside = add_detached(repo, env / "wt/one")
+    agent = add_worktree(repo, "agent")
+    doc = run_json(capsys, "worktrees")
+    assert [w["path"] for w in doc["worktrees"]] == [str(agent)]
+    assert [o["paths"] for o in doc["other_worktrees"]] == [[str(beside)]]
 
 
 def test_report_fails_when_a_repo_cannot_list_its_worktrees(
@@ -661,6 +799,35 @@ def test_archives_stay_in_one_folder_when_the_machine_is_renamed(
     assert {r.remote.startswith(f"{folder}/") for r in dg.read_manifest()} == {True}
     assert len(list(Path(dg.CFG.remote_root).iterdir())) == 1
     assert dg.main(["archives", "--verify"]) == 0
+
+
+@needs_pipeline
+@pytest.mark.parametrize("change", ["remote_root", "remote"])
+def test_archives_are_looked_for_where_they_were_put_after_a_config_change(
+    archived: Path,
+    tmp_path: Path,
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(dg, "remote_configured", lambda: True)
+    folder = dg.CFG.remote_base
+    value = {"remote_root": str(tmp_path / "elsewhere"), "remote": "another"}[change]
+    monkeypatch.setattr(dg, "CFG", dataclasses.replace(dg.CFG, **{change: value}))
+
+    assert dg.check_archives().status == "ok"
+    assert run_json(capsys, "status")["archives"]["location"] == folder
+    assert dg.main(["status"]) == 0
+    assert f"1 on {folder} " in capsys.readouterr().out
+    assert dg.main(["archives", "--verify"]) == 0
+    assert f" on {folder} " in capsys.readouterr().out
+
+    shutil.rmtree(tmp_path / "remote")
+    missing = dg.check_archives()
+    assert missing.status == "fail" and f"{folder} does not exist" in missing.detail
+    fake_tool(tmp_path / "signed-out", "rclone", "echo 'token expired' >&2; exit 1")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'signed-out'}{os.pathsep}{os.environ['PATH']}")
+    assert "reconnect :local:" in dg.check_archives().fix
 
 
 @needs_pipeline

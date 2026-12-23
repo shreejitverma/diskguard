@@ -979,21 +979,34 @@ def classify_worktree(
     return WorktreeState(repo, wt, "removable", idle)
 
 
-def linked_worktrees(res: Result) -> list[tuple[Path, Worktree]]:
-    """Every existing linked worktree with its repository. Folders and repositories
+def linked_worktrees(res: Result) -> Iterator[tuple[Path, Worktree]]:
+    """Every linked worktree that git has on record, with its repository. It may be gone
+    or closed to us: nothing here looks at the worktree itself. Folders and repositories
     that cannot be read go to res, so that they are never mistaken for having none."""
-    found = []
     unreadable: list[str] = []
+    seen: set[Path] = set()
     for repo in iter_repos(CFG.scan_roots, unreadable):
+        real = _resolve(repo)
+        if real in seen:  # scan roots may overlap
+            continue
+        seen.add(real)
         try:
             trees = list_worktrees(repo) if has_worktrees(repo) else []
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             res.fail(str(exc))
             continue
-        # the first is the main checkout
-        found += [(repo, wt) for wt in trees[1:] if wt.path.exists()]
+        for wt in trees[1:]:  # the first is the main checkout
+            yield repo, wt
     res.report_unreadable(unreadable)
-    return found
+
+
+def _is_present(path: Path) -> bool:
+    """Whether path exists. Raises if that cannot be told."""
+    try:
+        path.stat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def agent_worktrees(
@@ -1009,7 +1022,8 @@ def agent_worktrees(
         if not is_agent_worktree(wt.path):
             continue
         try:
-            yield classify_worktree(repo, wt, cwds, scheduled, not unread_jobs, now)
+            if _is_present(wt.path):
+                yield classify_worktree(repo, wt, cwds, scheduled, not unread_jobs, now)
         except FileNotFoundError:
             continue
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1024,36 +1038,51 @@ class WorktreeFolder:
     folder: Path
     paths: tuple[Path, ...]
 
-    @property
-    def marker(self) -> str | None:
-        """The agent_worktree_markers entry that would cover exactly this folder, or
-        None if the folder also holds repositories, whose worktrees it would claim."""
-        if is_within(self.repo, self.folder):
-            return None
-        if any(is_within(root, self.folder) for root in CFG.scan_roots):
-            return None
-        return f"{self.folder}/"
-
-    def size(self, sizes: dict[Path, int | None]) -> dict[str, int]:
+    def size(self, sizes: dict[Path, int | None]) -> dict[str, int | None]:
         known = [b for p in self.paths if (b := sizes[p]) is not None]
-        return {"bytes": sum(known), "unsized": len(self.paths) - len(known)}
+        return {"bytes": sum(known) if known else None, "unsized": len(self.paths) - len(known)}
 
 
-def worktree_folders(linked: Iterable[tuple[Path, Worktree]]) -> list[WorktreeFolder]:
-    """linked by the folder that holds them, largest group first. Pools that a tool
-    manages itself are left out: `report` lists each as one location."""
+def other_worktree_folders(
+    res: Result, linked: Iterable[tuple[Path, Worktree]]
+) -> list[WorktreeFolder]:
+    """The worktrees among linked that no agent marker matches, by the folder that holds
+    them, largest group first. Pools that a tool manages itself are left out: `report`
+    lists each as one location. Worktrees that cannot be read go to res."""
     pools = [_resolve(HOME / ".treehouse"), _resolve(HOME / ".no-mistakes/worktrees")]
     groups: dict[tuple[Path, Path], list[Path]] = {}
     for repo, wt in linked:
+        if is_agent_worktree(wt.path):
+            continue
         if any(is_within(_resolve(wt.path), pool) for pool in pools):
             continue
-        # An agent may give each worktree a folder of its own below the marker.
-        text = f"{wt.path}/"
-        ends = [text.find(m) + len(m) for m in CFG.agent_worktree_markers if m in text]
-        folder = Path(text[: min(ends)]) if ends else wt.path.parent
-        groups.setdefault((repo, folder), []).append(wt.path)
+        try:
+            if _is_present(wt.path):
+                groups.setdefault((repo, wt.path.parent), []).append(wt.path)
+        except OSError as exc:
+            res.notes.append(f"cannot inspect {wt.path}: {exc}")
     folders = [WorktreeFolder(*key, tuple(sorted(paths))) for key, paths in groups.items()]
     return sorted(folders, key=lambda f: (-len(f.paths), f.folder))
+
+
+def marker_for(folder: Path, linked: Iterable[tuple[Path, Worktree]]) -> str | None:
+    """The agent_worktree_markers entry that covers folder, or None unless folder is
+    no checkout itself and holds no directory but linked worktrees: any other may be or
+    hold a repository, whose worktrees the entry would claim."""
+    trees = {_resolve(wt.path) for _, wt in linked}
+    try:
+        real = on_disk(folder)
+        if any(is_within(_resolve(root), real) for root in CFG.scan_roots):
+            return None
+        if _is_present(real / ".git"):
+            return None
+        with os.scandir(real) as entries:
+            children = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+        if any(child not in trees or _is_repo(child) for child in children):
+            return None
+    except OSError:
+        return None
+    return f"{folder}/"
 
 
 def sweep_agent_worktrees(dry_run: bool) -> Result:
@@ -1129,10 +1158,11 @@ def common_ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, 
 def cmd_worktrees(args: argparse.Namespace) -> int:
     res = Result("worktrees")
     states: list[WorktreeState] = []
+    linked: list[tuple[Path, Worktree]] = []
     others: list[WorktreeFolder] = []
     try:
-        linked = linked_worktrees(res)
-        others = worktree_folders((r, wt) for r, wt in linked if not is_agent_worktree(wt.path))
+        linked = list(linked_worktrees(res))
+        others = other_worktree_folders(res, linked)
         states = sorted(
             agent_worktrees(res, time.time(), linked),
             key=lambda s: (s.verdict != "removable", -s.idle_days),
@@ -1174,7 +1204,7 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
     if not states:
         if not res.failures:
             print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
-        print_other_worktrees(others, sizes)
+        print_other_worktrees(others, linked, sizes)
         return code
     summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
     print(f"{len(states)} agent worktrees ({summary})")
@@ -1200,11 +1230,15 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
         "next: `diskguard sweep --only worktrees --dry-run`; removable = clean, idle "
         f">= {CFG.worktree_idle_days:g}d, unused; branches are always kept"
     )
-    print_other_worktrees(others, sizes)
+    print_other_worktrees(others, linked, sizes)
     return code
 
 
-def print_other_worktrees(others: list[WorktreeFolder], sizes: dict[Path, int | None]) -> None:
+def print_other_worktrees(
+    others: list[WorktreeFolder],
+    linked: list[tuple[Path, Worktree]],
+    sizes: dict[Path, int | None],
+) -> None:
     """Worktrees that no sweep touches, because nothing says an agent made them."""
     if not others:
         return
@@ -1215,10 +1249,13 @@ def print_other_worktrees(others: list[WorktreeFolder], sizes: dict[Path, int | 
         size = ""
         if sizes:
             total = o.size(sizes)
-            size = f"\t{fmt(total['bytes'])}"
-            size += f" ({total['unsized']} not sized)" if total["unsized"] else ""
-        print(f"{o.repo.name}\t{len(o.paths)}\t{tilde(o.folder)}{size}")
-    if marker := next((o.marker for o in others if o.marker), None):
+            missing = f"{total['unsized']} not sized"
+            if total["bytes"] is None:
+                size = f"\t{missing}"
+            else:
+                size = f"\t{fmt(total['bytes'])}" + (f" ({missing})" if total["unsized"] else "")
+        print(f"{tilde(o.repo)}\t{len(o.paths)}\t{tilde(o.folder)}{size}")
+    if marker := next((m for o in others if (m := marker_for(o.folder, linked))), None):
         print(
             f'next: if agents made them, add "{marker}" to agent_worktree_markers in '
             f"{tilde(CONFIG_PATH)} (setting it replaces the default list, so keep those entries)"
@@ -2783,13 +2820,19 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+def archive_folder(rec: ArchiveRecord) -> str:
+    """The host folder on the remote that holds rec. The config may name another remote
+    or remote_root by now; that is only where new archives go."""
+    base, sep, _ = rec.remote.partition(f"/{rec.host}/")
+    return base + sep.rstrip("/")
+
+
 def verify_archives(recs: list[ArchiveRecord]) -> list[tuple[ArchiveRecord, str]]:
     """Compare every record with what the remote holds now, using its server-side
     checksums (one listing per host folder, no downloads). Returns the problems."""
     by_base: dict[str, list[ArchiveRecord]] = {}
     for rec in recs:
-        base, sep, _ = rec.remote.partition(f"/{rec.host}/")
-        by_base.setdefault(base + sep.rstrip("/"), []).append(rec)
+        by_base.setdefault(archive_folder(rec), []).append(rec)
     problems = []
     for base, group in by_base.items():
         r = run(
@@ -2835,8 +2878,9 @@ def cmd_archives(args: argparse.Namespace) -> int:
     if not recs:
         print("0 archives recorded")
         return 0
+    folders = ", ".join(sorted({archive_folder(r) for r in recs}))
     print(
-        f"{len(recs)} archives, {fmt(sum(r.bytes for r in recs))} on {CFG.remote} "
+        f"{len(recs)} archives, {fmt(sum(r.bytes for r in recs))} on {folders} "
         f"(from {fmt(sum(r.source_bytes for r in recs))} local)"
     )
     if problems is not None:
@@ -3114,20 +3158,21 @@ def known_spots() -> list[Spot]:
     return [Spot(category, *spot) for category, spots in groups.items() for spot in spots]
 
 
-def worktree_spots(res: Result) -> dict[Spot, tuple[Path, ...]]:
-    """The folders of linked worktrees, wherever they are, each with the worktrees to
+def worktree_spots(res: Result) -> list[tuple[Spot, tuple[Path, ...]]]:
+    """The folders of the worktrees outside the agent folders, each with the worktrees to
     measure: the folder itself may hold much more."""
-    return {
-        Spot(
-            "ai",
-            f"worktrees of {f.repo.name} ({len(f.paths)})",
-            f.folder,
-            "`diskguard worktrees --sizes`"
-            if is_agent_worktree(f.paths[0])
-            else "never swept; `git worktree remove` the finished ones",
-        ): f.paths
-        for f in worktree_folders(linked_worktrees(res))
-    }
+    return [
+        (
+            Spot(
+                "ai",
+                f"worktrees of {tilde(f.repo)} ({len(f.paths)})",
+                f.folder,
+                "never swept; `git worktree remove` the finished ones",
+            ),
+            f.paths,
+        )
+        for f in other_worktree_folders(res, linked_worktrees(res))
+    ]
 
 
 def _combined(sizes: list[tuple[int | None, str]]) -> tuple[int | None, str]:
@@ -3141,20 +3186,21 @@ def _combined(sizes: list[tuple[int | None, str]]) -> tuple[int | None, str]:
 
 def cmd_report(args: argparse.Namespace) -> int:
     res = Result("report")
-    held: dict[Spot, tuple[Path, ...]] = {s: (s.path,) for s in known_spots() if s.path.exists()}
+    held: list[tuple[Spot, tuple[Path, ...]]] = [
+        (s, (s.path,))
+        for s in known_spots()
+        if args.category in (None, s.category) and s.path.exists()
+    ]
     if args.category in (None, "ai"):
-        held |= worktree_spots(res)
-    spots = [s for s in held if args.category in (None, s.category)]
+        held += worktree_spots(res)
     # Every path on its own, so that a folder of many worktrees is sized in parallel.
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        sizing = {
-            s: [pool.submit(_du_measure, p, timeout=args.timeout) for p in held[s]] for s in spots
-        }
-        measured = [_combined([job.result() for job in sizing[s]]) for s in spots]
-    rows = sorted(
-        ((sp, b, reason) for sp, (b, reason) in zip(spots, measured, strict=True)),
-        key=lambda r: -(r[1] or 0),
-    )
+        sizing = [
+            (s, [pool.submit(_du_measure, p, timeout=args.timeout) for p in paths])
+            for s, paths in held
+        ]
+        rows = [(s, *_combined([job.result() for job in jobs])) for s, jobs in sizing]
+    rows.sort(key=lambda r: -(r[1] or 0))
     rows = [r for r in rows if (r[1] or 0) >= args.min_mib * 1024**2 or r[2]]
     clones = (
         sum(len(list(r.glob("code_sign_clone.*"))) for r in chrome_clone_roots())
@@ -3173,6 +3219,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 for sp, b, reason in rows
             ],
             errors=res.failures,
+            notes=res.notes,
         )
         return code
     res.print_problems()
@@ -3214,6 +3261,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     clones = sum(len(list(r.glob("code_sign_clone.*"))) for r in chrome_clone_roots())
     recs = read_manifest()
     archived = sum(r.bytes for r in recs)
+    location = archive_folder(recs[-1]) if recs else CFG.remote_base
     remote_ok = remote_configured()
     jobs = installed_jobs()
     failing = {
@@ -3230,7 +3278,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             low=low,
             low_space_bytes=int(CFG.low_space_gib * GiB),
             chrome_clones=clones,
-            archives={"count": len(recs), "bytes": archived, "location": CFG.remote_base},
+            archives={"count": len(recs), "bytes": archived, "location": location},
             remote_configured=remote_ok,
             config={"path": CONFIG_PATH, "loaded": CONFIG_PATH.exists()},
             scan_roots=CFG.scan_roots,
@@ -3243,7 +3291,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"({'LOW' if low else 'ok'}, alert below {CFG.low_space_gib:g} GiB)"
     )
     print(f"chrome clones: {clones} leaked dirs")
-    print(f"archives: {len(recs)} on {CFG.remote_base} ({fmt(archived)})")
+    print(f"archives: {len(recs)} on {location} ({fmt(archived)})")
     print(f"remote '{CFG.remote}': {'configured' if remote_ok else 'NOT configured'}")
     cfg_state = "loaded" if CONFIG_PATH.exists() else "defaults (no file)"
     print(
@@ -3373,15 +3421,17 @@ def check_archives() -> Check:
     if ready and not recs:
         return Check("archives", "ok", f"0 recorded; remote {CFG.remote!r} is configured")
     if ready:
+        folder = archive_folder(recs[-1])
+        remote = folder[:1] + folder[1:].partition(":")[0]  # ":local" starts with a colon
         # Listing the folder proves the sign-in still works; a revoked token does not
         # show in rclone's config. Only a warning, because the machine may be offline.
         try:
-            r = run(["rclone", "lsf", "--max-depth", "1", CFG.remote_base], check=False, timeout=60)
+            r = run(["rclone", "lsf", "--max-depth", "1", folder], check=False, timeout=60)
             if r.returncode in RCLONE_NOT_FOUND:
                 return Check(
                     "archives",
                     "fail",
-                    f"{len(recs)} recorded, but {CFG.remote_base} does not exist",
+                    f"{len(recs)} recorded, but {folder} does not exist",
                     "look in the trash of the remote; `diskguard archives --verify` lists "
                     "what is missing",
                 )
@@ -3389,8 +3439,8 @@ def check_archives() -> Check:
         except subprocess.TimeoutExpired:
             error = "no answer within 60 s"
         if error:
-            detail = f"{len(recs)} recorded, but {CFG.remote!r} cannot be reached: {error}"
-            return Check("archives", "warn", detail, f"`rclone config reconnect {CFG.remote}:`")
+            detail = f"{len(recs)} recorded, but {remote!r} cannot be reached: {error}"
+            return Check("archives", "warn", detail, f"`rclone config reconnect {remote}:`")
         return Check("archives", "ok", f"{len(recs)} recorded, remote reachable")
     problem = (
         f"missing {', '.join(missing)}" if missing else f"no rclone remote named {CFG.remote!r}"

@@ -3277,7 +3277,8 @@ CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults 
 # docker_build_cache_until = "168h"
 # docker_image_until = "336h"
 # scan_roots = ["~/github"]         # where your repos live (searched two levels deep)
-# agent_worktree_markers = ["/.claude/worktrees/", "/.codex/worktrees/", "/.worktrees/"]
+# agent_worktree_markers = ["/.claude/worktrees/", "/.codex/worktrees/", "/.cursor/worktrees/", \
+"/.gemini/worktrees/", "/.worktrees/", "/conductor/workspaces/"]
 # Gitignored output that is safe to lose with an idle agent worktree, as
 # "[<repo path>:]<path from the worktree root>". `diskguard worktrees` suggests entries.
 # worktree_disposable = ["~/github/mysite:public/data", "build"]

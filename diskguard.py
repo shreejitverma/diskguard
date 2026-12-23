@@ -1240,13 +1240,13 @@ def print_other_worktrees(
     sizes: dict[Path, int | None],
 ) -> None:
     """Worktrees that no sweep removes, because nothing says an agent made them. The
-    artifact sweep still applies inside them, as in any checkout."""
+    artifact sweep still applies inside those under the scan roots."""
     if not others:
         return
     count = sum(len(o.paths) for o in others)
     print(
         f"{count} other worktrees, which no sweep removes because they are outside the agent "
-        "folders; dependency folders and caches in them still go after "
+        "folders; dependency folders and caches in those under the scan roots still go after "
         f"{CFG.artifact_idle_days:g} idle days"
     )
     print("repo\tworktrees\tfolder" + ("\tsize" if sizes else ""))

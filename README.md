@@ -104,7 +104,7 @@ Nothing is deleted unless it is reproducible or verified elsewhere.
 When in doubt, diskguard keeps the data and says why.
 
 - **Agent worktrees** are removed only when all of these hold:
-  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so no sweep removes a hand-made worktree: `diskguard worktrees` lists it, `diskguard report` sizes it, and only the artifact rule below applies inside it;
+  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so no sweep removes a hand-made worktree: `diskguard worktrees` lists it, `diskguard report` sizes it, and only the artifact rule below applies inside it, if it lies under `scan_roots`;
   - it is unlocked, no process works in it, has a file in it open or names it on its command line, and no launchd job, systemd unit or cron table names it;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
   - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
@@ -220,7 +220,7 @@ After changing `low_space_gib`, run `diskguard install` again, because the hourl
 ### Worktrees in other folders
 
 If your agents keep worktrees somewhere else, such as `~/github/mysite-wt/`, `diskguard worktrees` lists the folder but no sweep removes the worktrees in it.
-Idle dependency folders and caches inside them still go after `artifact_idle_days`, as in any checkout.
+Under `scan_roots`, idle dependency folders and caches inside them still go after `artifact_idle_days`.
 To have the folder swept by the same rules as the agent folders, add the absolute path that the last line of `diskguard worktrees` suggests to `agent_worktree_markers`.
 The key is a list of text to find in the worktree's absolute path, so `~` never matches.
 No path is suggested for a folder that holds any directory besides worktrees, because that may be a repository whose own worktrees the entry would claim.

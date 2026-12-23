@@ -34,7 +34,8 @@ These only read. Add `--json` to any of them for one JSON document with sizes in
 A worktree that is not `removable` holds something: uncommitted files, ignored data, a detached commit, a submodule, or something a running process or a scheduled job uses.
 Never force it with `git worktree remove --force` or `rm -rf`.
 If a scheduled job cannot be read, nothing is removable; show the user the file that the error names.
-Worktrees under "other worktrees" are outside the agent folders and no sweep removes them, but idle dependency folders and caches in them still go after `artifact_idle_days`.
+Worktrees under "other worktrees" are outside the agent folders and no sweep removes them.
+In those under `scan_roots`, idle dependency folders and caches still go after `artifact_idle_days`.
 Remove one only with a yes for that worktree, after checking that it is merged, clean and unused.
 If the blocker is generated output, suggest a `worktree_disposable` entry for the user's config and let them decide.
 

@@ -91,6 +91,7 @@ diskguard doctor --json || echo "needs attention"
 
 Sizes are in bytes, ages in days, and times in ISO 8601.
 Within one `schema_version`, keys are added but never renamed or removed.
+When a check cannot run, the exit code is 1 and the document has the reason in `errors`; its other keys may then be empty or missing.
 
 [`skills/diskguard/SKILL.md`](skills/diskguard/SKILL.md) teaches an agent to look first, ask before deleting, and never force past a verdict.
 Copy the folder to `~/.claude/skills/` or wherever your agent loads skills from.
@@ -102,7 +103,7 @@ When in doubt, diskguard keeps the data and says why.
 
 - **Agent worktrees** are removed only when all of these hold:
   - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so hand-made worktrees are never touched;
-  - it is unlocked, no process works in it, has a file in it open or was started from it, and no launchd job, systemd unit or cron table names it;
+  - it is unlocked, no process works in it, has a file in it open or names it on its command line, and no launchd job, systemd unit or cron table names it;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
   - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
   - HEAD is on a branch or contained in a branch, tag or remote ref, and no rebase, merge or bisect is unfinished, so commits are never orphaned;
@@ -110,8 +111,10 @@ When in doubt, diskguard keeps the data and says why.
 
   The branch is kept; recreate the checkout with `git worktree add <path> <branch>`.
 - **treehouse** pools are delegated to `treehouse prune`, which removes only merged, clean, idle, unleased worktrees.
-- **Artifacts** (`.venv`, `node_modules`, `target`, `.next`, caches, ...) are removed only with evidence they can be rebuilt (a lockfile or manifest beside them), after 21 idle days, outside any process's working directory.
-  One that a process has open or was started from is always kept, and so is every one in a project that a launchd job, systemd unit or crontab line names.
+- **Artifacts** (`.venv`, `node_modules`, `target`, `.next`, caches, ...) are removed only with evidence they can be rebuilt (a lockfile or manifest beside them), after 21 idle days.
+  They are always kept while their project is in use, by the same test as for worktrees: a process or job that works in or names any part of the git checkout protects every install in it.
+  One that names only the main checkout does not protect its linked worktrees, and one that names only a scan root or your home directory does not protect the projects in it.
+  Jobs may spell the path from `/`, `~`, `$HOME` or relative to your home directory, where cron and systemd start them.
   If your crontab, or a job file in your own `~/Library/LaunchAgents` or systemd user folders, cannot be read or parsed, every dependency install and every agent worktree is kept and the sweep fails, naming the file.
   Only `crontab -l` answering "no crontab for" you counts as an empty table.
   Caches such as `__pycache__` still go, and job files of the system that you may not read are ignored.

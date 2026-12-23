@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import json
 import os
 import shutil
 import subprocess
@@ -101,6 +102,13 @@ def test_every_sweep_is_refused_in_a_container_unless_allowed(
     assert ran == []
     assert capsys.readouterr().out.count("allow_container = true") == len(dg.SWEEP_NAMES)
     assert dg.check_in_use_detection().status == "fail"
+    assert dg.main(["worktrees"]) == 1
+    text = capsys.readouterr()
+    assert "error: running in a container" in text.err and "0 agent worktrees" not in text.out
+    assert dg.main(["worktrees", "--json"]) == 1
+    doc = json.loads(capsys.readouterr().out)
+    assert (doc["worktrees"], doc["counts"]) == ([], {})
+    assert "allow_container = true" in doc["errors"][0]
     monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, allow_container=True))
     assert dg.main(["sweep", *dry_run]) == 0
     assert ran == list(dg.SWEEP_NAMES)

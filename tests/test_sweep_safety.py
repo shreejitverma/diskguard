@@ -28,6 +28,10 @@ def ignoring_repo(env: Path, *patterns: str) -> Path:
     return repo
 
 
+def job_uses(art: Path, scheduled: str) -> bool:
+    return dg.used_by(dg.project_roots(art), {Path("/")}, scheduled) == "a scheduled job"
+
+
 # ------------------------------------------------------------ in-use detection
 
 
@@ -210,7 +214,7 @@ def test_system_jobs_are_read_where_allowed_and_tolerated_where_not(
     private.write_text("secret")
     private.chmod(0)
     failures: list[str] = []
-    assert dg.named_by_schedule(env / "github/proj/.venv", dg.scheduled_commands(failures))
+    assert job_uses(env / "github/proj/.venv", dg.scheduled_commands(failures))
     assert failures == []
 
 
@@ -444,8 +448,16 @@ def test_old_is_older_than_every_default_threshold() -> None:
         ("0 * * * * cd ~/github/proj && .venv/bin/python x.py", True),
         ("0 * * * * $HOME/github/proj/run.sh", True),
         ("ExecStart=%h/github/proj/run.sh", True),
+        ("0 * * * * cd github/proj && .venv/bin/python x.py", True),
+        ("0 * * * * github/proj/run.sh", True),
+        ("0 * * * * ./github/proj/run.sh", True),
         ("0 * * * * {p}-other/run.sh", False),
         ("0 * * * * {p}.old/run.sh", False),
+        ("0 * * * * github/proj-other/run.sh", False),
+        ("0 * * * * my-github/proj/run.sh", False),
+        ("0 * * * * /srv/github/proj/run.sh", False),
+        ("0 * * * * ls ~/github", False),
+        ("0 * * * * ls ~/", False),
     ],
 )
 def test_project_of_a_scheduled_job_keeps_its_install(env: Path, job: str, kept: bool) -> None:
@@ -455,7 +467,7 @@ def test_project_of_a_scheduled_job_keeps_its_install(env: Path, job: str, kept:
     unit.parent.mkdir(parents=True)
     unit.write_text(job.format(p=project))
     for art in (project / ".venv", project / "sub/node_modules"):
-        assert dg.named_by_schedule(art, dg.scheduled_commands([])) is kept
+        assert job_uses(art, dg.scheduled_commands([])) is kept
 
 
 @pytest.mark.parametrize(
@@ -474,8 +486,8 @@ def test_escaped_spelling_of_a_path_in_a_job_is_recognised(env: Path, name: str,
     unit.parent.mkdir(parents=True)
     unit.write_text(job)
     scheduled = dg.scheduled_commands([])
-    assert dg.named_by_schedule(env / "github" / name / ".venv", scheduled)
-    assert not dg.named_by_schedule(env / f"github/{name}-other/.venv", scheduled)
+    assert job_uses(env / "github" / name / ".venv", scheduled)
+    assert not job_uses(env / f"github/{name}-other/.venv", scheduled)
 
 
 @pytest.mark.parametrize("name", ['say "hi"', "back\\slash"])
@@ -488,21 +500,21 @@ def test_path_with_quotes_or_backslashes_in_a_plist_is_recognised(
     agents.mkdir(parents=True)
     command = ["/bin/sh", "-c", re.sub(r"([^\w/.-])", r"\\\1", script)] if shell else [script]
     (agents / "job.plist").write_bytes(plistlib.dumps({"ProgramArguments": command}))
-    assert dg.named_by_schedule(env / "github" / name / ".venv", dg.scheduled_commands([]))
+    assert job_uses(env / "github" / name / ".venv", dg.scheduled_commands([]))
 
 
 def test_a_job_naming_the_main_checkout_does_not_pin_its_worktrees(env: Path) -> None:
     repo = make_repo(env / "github/r")
     wt = add_worktree(repo, "w")
-    assert not dg.named_by_schedule(wt / "node_modules", f"{repo}/run.sh")
-    assert dg.named_by_schedule(repo / "node_modules", f"{repo}/run.sh")
+    assert not job_uses(wt / "node_modules", f"{repo}/run.sh")
+    assert job_uses(repo / "node_modules", f"{repo}/run.sh")
 
 
 def test_a_home_directory_under_git_does_not_pin_every_project(env: Path) -> None:
     (env / ".git").mkdir()
     project = env / "github/loose"
     project.mkdir()
-    assert not dg.named_by_schedule(project / ".venv", f"{env}/bin/backup.sh")
+    assert not job_uses(project / ".venv", f"{env}/bin/backup.sh")
 
 
 @pytest.mark.parametrize("name", ["service", "Büro"])
@@ -534,6 +546,96 @@ def test_venv_of_a_running_program_is_kept(
             proc.kill()
     dg.sweep_stale_artifacts(dry_run=False)
     assert not python.exists()
+
+
+def running(*command: str, cwd: Path | str = "/") -> subprocess.Popen[str]:
+    """A process that has printed `up`, so its command line is in place."""
+    proc = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, text=True)
+    assert proc.stdout is not None and proc.stdout.readline() == "up\n"
+    return proc
+
+
+SERVER = "import time\nprint('up', flush=True)\ntime.sleep(60)\n"
+
+
+@pytest.mark.parametrize("kind", ["worktree", "plain", "monorepo"])
+@pytest.mark.parametrize("evidence", ["command", "cwd"])
+def test_running_program_keeps_every_install_of_its_project(
+    env: Path, kind: str, evidence: str
+) -> None:
+    """A Node server closes its modules once loaded, so only its command line or
+    working directory tells that it still needs node_modules."""
+    if kind == "plain":
+        project = env / "github/plain"
+        project.mkdir()
+    else:
+        project = make_repo(env / "github/r")
+        if kind == "worktree":
+            project = add_worktree(project, "w")
+    package = project / "packages/a" if kind == "monorepo" else project
+    (package / "node_modules").mkdir(parents=True)
+    (package / "package.json").write_text("{}")
+    (project / "server.py").write_text(SERVER)
+    age(package)
+    if kind == "worktree":
+        backdate_worktree(project)
+    if kind == "monorepo":
+        for name in ("HEAD", "logs/HEAD"):
+            os.utime(project / ".git" / name, (OLD, OLD))
+    by_name = evidence == "command"
+    argv = [str(project / "server.py")] if by_name else ["-c", SERVER]
+    with running(sys.executable, *argv, cwd="/" if by_name else project) as proc:
+        try:
+            res = dg.sweep_stale_artifacts(dry_run=False)
+            assert (res.removed, res.failures) == (0, [])
+            assert (package / "node_modules").exists()
+            assert any("used by a process" in n for n in res.notes)
+        finally:
+            proc.kill()
+    assert dg.sweep_stale_artifacts(dry_run=False).removed == 1
+
+
+def test_program_of_the_main_checkout_or_the_scan_root_does_not_pin_a_worktree(env: Path) -> None:
+    repo = ignoring_repo(env, "node_modules")
+    (repo / "server.py").write_text(SERVER)
+    wt = add_worktree(repo, "w")
+    (wt / "node_modules").mkdir()
+    (wt / "draft.md").write_text("unsaved work")
+    age(wt)
+    backdate_worktree(wt)
+    with (
+        running(sys.executable, str(repo / "server.py"), cwd=repo) as one,
+        running(sys.executable, "-c", SERVER, str(env / "github"), cwd=env / "github") as two,
+    ):
+        try:
+            assert dg.sweep_stale_artifacts(dry_run=False).targets == [wt / "node_modules"]
+        finally:
+            one.kill()
+            two.kill()
+
+
+def test_relative_path_on_a_command_line_is_not_taken_for_one_in_the_home_folder(
+    env: Path,
+) -> None:
+    """It is relative to the process's own working directory."""
+    project = env / "github/proj"
+    (project / "node_modules").mkdir(parents=True)
+    (project / "package.json").write_text("{}")
+    age(project)
+    with running(sys.executable, "-c", SERVER, "github/proj/server.js") as proc:
+        try:
+            assert dg.sweep_stale_artifacts(dry_run=False).removed == 1
+        finally:
+            proc.kill()
+
+
+def test_worktree_named_relative_to_home_by_a_job_is_kept(env: Path, tmp_path: Path) -> None:
+    wt = add_worktree(make_repo(env / "github/r"), "w")
+    backdate_worktree(wt)
+    line = f"0 * * * * cd {wt.relative_to(env)} && ./run.sh"
+    fake_tool(tmp_path / "cron", "crontab", f"echo '{line}'")
+    assert dg.sweep_agent_worktrees(dry_run=False).removed == 0
+    assert wt.exists()
 
 
 def test_worktree_that_a_program_was_started_from_is_kept(env: Path) -> None:
@@ -616,9 +718,9 @@ def test_submodule_of_a_locked_worktree_keeps_its_install(env: Path) -> None:
     assert dg.enclosing_linked_worktree(art) == wt
     backdate_worktree(wt)
     os.utime(wt, (OLD, OLD))
-    assert dg._in_idle_agent_worktree(art, {Path("/")}, time.time())
+    assert dg._in_idle_agent_worktree(art, time.time())
     git("worktree", "lock", str(wt), cwd=repo)
-    assert not dg._in_idle_agent_worktree(art, {Path("/")}, time.time())
+    assert not dg._in_idle_agent_worktree(art, time.time())
 
 
 @pytest.mark.parametrize("ref", ["refs/worktree/keep", "refs/bisect/bad"])

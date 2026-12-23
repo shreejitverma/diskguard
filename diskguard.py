@@ -471,11 +471,20 @@ def _proc_open_files() -> set[str]:
     return {p for p in found if p.startswith("/")}
 
 
+def _process_table(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run lsof or ps. No in-use check can do without them, so a hang is a
+    RuntimeError, which stops the caller instead of skipping one folder."""
+    try:
+        return run(cmd, check=False, timeout=timeout, env=UTF8_ENV)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"cannot list processes: {exc}") from exc
+
+
 def process_cwds() -> set[Path]:
     """Current working directories of every process we can see. Raises rather than
     returning an empty set, because an empty set would disable every in-use check."""
     if IS_MACOS:
-        r = run(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"], check=False, timeout=120, env=UTF8_ENV)
+        r = _process_table(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"], timeout=120)
         names: Iterable[str] = _lsof_names(r.stdout)
     else:
         require_visible_processes()
@@ -500,7 +509,7 @@ def open_files(max_age: float = 5.0) -> tuple[str, ...]:
     if _OPEN_FILES is not None and max_age > 0 and now - _OPEN_FILES[0] <= max_age:
         return _OPEN_FILES[1]
     if IS_MACOS:
-        r = run(["lsof", "-nP", "-Fn", "-w"], check=False, timeout=300, env=UTF8_ENV)
+        r = _process_table(["lsof", "-nP", "-Fn", "-w"], timeout=300)
         paths = _lsof_names(r.stdout)
         if r.returncode not in (0, 1) or not paths:
             raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
@@ -892,14 +901,14 @@ class WorktreeState:
 
 
 def classify_worktree(
-    repo: Path, wt: Worktree, cwds: set[Path], commands: str, jobs_known: bool, now: float
+    repo: Path, wt: Worktree, cwds: set[Path], scheduled: str, jobs_known: bool, now: float
 ) -> WorktreeState:
-    """commands is the text of all running and scheduled commands; without
-    jobs_known some scheduled ones are missing from it, so nothing is removable."""
+    """scheduled is the text of all scheduled commands; without jobs_known some are
+    missing from it, so nothing is removable."""
     idle = age_days(worktree_last_activity(wt.path), now)
     if wt.locked:
         return WorktreeState(repo, wt, "locked", idle)
-    if in_use(wt.path, cwds) or names_path(commands, wt.path):
+    if used_by({wt.path}, cwds, scheduled):
         return WorktreeState(repo, wt, "in-use", idle)
     if idle < CFG.worktree_idle_days:
         return WorktreeState(repo, wt, "recent", idle)
@@ -916,7 +925,7 @@ def agent_worktrees(res: Result, now: float) -> Iterator[WorktreeState]:
     that cannot be read go to res, so that they are never mistaken for having none."""
     cwds = process_cwds()
     unread_jobs: list[str] = []
-    commands = process_commands() + "\n" + scheduled_commands(unread_jobs)
+    scheduled = scheduled_commands(unread_jobs)
     res.failures += unread_jobs
     unreadable: list[str] = []
     for repo in iter_repos(CFG.scan_roots, unreadable):
@@ -929,7 +938,7 @@ def agent_worktrees(res: Result, now: float) -> Iterator[WorktreeState]:
             if wt.path == repo or not is_agent_worktree(wt.path) or not wt.path.exists():
                 continue
             try:
-                yield classify_worktree(repo, wt, cwds, commands, not unread_jobs, now)
+                yield classify_worktree(repo, wt, cwds, scheduled, not unread_jobs, now)
             except FileNotFoundError:
                 continue
             except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1009,10 +1018,14 @@ def common_ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, 
 
 def cmd_worktrees(args: argparse.Namespace) -> int:
     res = Result("worktrees")
-    states = sorted(
-        agent_worktrees(res, time.time()),
-        key=lambda s: (s.verdict != "removable", -s.idle_days),
-    )
+    states: list[WorktreeState] = []
+    try:
+        states = sorted(
+            agent_worktrees(res, time.time()),
+            key=lambda s: (s.verdict != "removable", -s.idle_days),
+        )
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        res.fail(str(exc))
     counts = collections.Counter(st.verdict for st in states)
     sizes = measure([st.tree.path for st in states]) if args.sizes else {}
     code = 1 if res.failures else 0
@@ -1038,7 +1051,8 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
         return code
     res.print_problems()
     if not states:
-        print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
+        if not res.failures:
+            print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
         return code
     summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
     print(f"{len(states)} agent worktrees ({summary})")
@@ -1193,9 +1207,9 @@ def enclosing_linked_worktree(path: Path) -> Path | None:
     return None
 
 
-def _in_idle_agent_worktree(art: Path, cwds: set[Path], now: float) -> bool:
-    """True if art sits in an unlocked, unused agent worktree idle for
-    worktree_idle_days. Such a worktree may hold work that must stay, but its
+def _in_idle_agent_worktree(art: Path, now: float) -> bool:
+    """True if art sits in an unlocked agent worktree idle for worktree_idle_days.
+    Such a worktree may hold work that must stay, but its
     dependency installs are only disk: the agent that made it is gone."""
     if not is_agent_worktree(art):
         return False
@@ -1204,9 +1218,6 @@ def _in_idle_agent_worktree(art: Path, cwds: set[Path], now: float) -> bool:
         return False
     gitdir = _gitfile_gitdir(root / ".git")
     if gitdir is None or (gitdir / "locked").exists():
-        return False
-    root_r = _resolve(root)
-    if any(is_within(c, root_r) for c in cwds):
         return False
     return age_days(worktree_last_activity(root), now) >= CFG.worktree_idle_days
 
@@ -1328,11 +1339,16 @@ def process_commands() -> str:
     /x/.venv/bin/python from another folder may hold nothing under .venv open:
     that path is a link to an interpreter elsewhere."""
     if IS_MACOS:
-        return run(["ps", "-axww", "-o", "command="], timeout=60, env=UTF8_ENV).stdout
+        r = _process_table(["ps", "-axww", "-o", "command="], timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(f"ps failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
+        return r.stdout
     lines = []
     for path in PROC.glob("[0-9]*/cmdline"):
         with contextlib.suppress(OSError):
             lines.append(os.fsdecode(path.read_bytes().replace(b"\0", b" ")))
+    if not any(lines):  # at minimum our own process has a command line
+        raise RuntimeError(f"{PROC} lists no command lines")
     return "\n".join(lines)
 
 
@@ -1351,30 +1367,39 @@ def project_roots(path: Path) -> set[Path]:
     return roots
 
 
-def names_path(text: str, path: Path) -> bool:
-    """Whether text mentions path or anything under it, but not a longer name."""
-    return any(
-        re.search(re.escape(spelling) + r"(?![\w.-])", text)
-        for spelling in {str(path), str(_resolve(path))}
-    )
+def names_path(text: str, path: Path, *, from_home: bool = False) -> bool:
+    """Whether text mentions path or anything under it, but not a longer name. With
+    from_home also relative to the home directory, where cron and systemd start jobs."""
+    spellings = {re.escape(str(p)) for p in (path, _resolve(path))}
+    if from_home:
+        spellings |= {
+            r"(?<![\w/.-])(?:\./)?" + re.escape(str(p.relative_to(home)))
+            for p, home in ((path, HOME), (_resolve(path), _resolve(HOME)))
+            if p != home and is_within(p, home)
+        }
+    return any(re.search(spelling + r"(?![\w.-])", text) for spelling in spellings)
 
 
-def named_by_schedule(art: Path, scheduled: str) -> bool:
-    """Whether a scheduled job names anything in art's project. The project and not
-    only art, because a job usually starts a script, or sets a working directory,
-    and reaches .venv/bin/python from there."""
-    return any(names_path(scheduled, root) for root in project_roots(art))
+def used_by(roots: set[Path], cwds: set[Path], scheduled: str) -> str:
+    """Who uses one of these folders: "a process", "a scheduled job" or, if nobody,
+    "". A process does if it works in the folder, has a file in it open or names it
+    on its command line, which is read afresh on every call. Both sweeps decide by
+    this, for the whole checkout: a program usually starts as a script or in a
+    working directory, and reaches .venv or node_modules from there."""
+    if any(in_use(root, cwds) for root in roots):
+        return "a process"
+    if any(names_path(scheduled, root, from_home=True) for root in roots):
+        return "a scheduled job"
+    commands = process_commands()
+    return "a process" if any(names_path(commands, root) for root in roots) else ""
 
 
-def _artifact_is_stale(art: Path, cwds: set[Path], now: float) -> bool:
+def _artifact_is_stale(art: Path, now: float) -> bool:
     if not regenerable_evidence(art):
         return False
-    if _in_idle_agent_worktree(art, cwds, now):
+    if _in_idle_agent_worktree(art, now):
         return True
     if age_days(project_last_activity(art), now) < CFG.artifact_idle_days:
-        return False
-    parent_r = _resolve(art.parent)
-    if any(is_within(c, parent_r) for c in cwds):
         return False
     if REGENERABLE[art.name]:
         repo_ts = tracked_repo_activity(art.parent)
@@ -1388,18 +1413,19 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
     Dependency dirs (.venv, node_modules, target, ...) inside a tracked part of a
     git repo are also kept while the repo itself has recent git activity, so an
     untouched package in an active monorepo keeps its install. Inside an idle
-    agent worktree the shorter worktree_idle_days applies. An artifact that a
-    process has open or a scheduled job names is always kept, and so is every
+    agent worktree the shorter worktree_idle_days applies. An artifact whose
+    project a process or a scheduled job uses is always kept, and so is every
     dependency dir while some scheduled job cannot be read."""
     res = Result("stale-artifacts")
-    cwds = {_resolve(c) for c in process_cwds()}
+    cwds = process_cwds()
     scheduled = scheduled_commands(res.failures)
     jobs_known = not res.failures
     now = time.time()
     unreadable: list[str] = []
     for art in find_regenerable(CFG.scan_roots, unreadable):
         try:
-            stale = _artifact_is_stale(art, cwds, now)
+            stale = _artifact_is_stale(art, now)
+            roots = project_roots(art)
         except FileNotFoundError:
             continue
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1409,16 +1435,10 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
         if not stale or (REGENERABLE[art.name] and not jobs_known):
             res.skipped += 1
             continue
-        used_by = (
-            "a process"
-            if open_paths_under(art) or names_path(process_commands(), art)
-            else "a scheduled job"
-            if named_by_schedule(art, scheduled)
-            else ""
-        )
-        if used_by:
+        if user := used_by(roots, cwds, scheduled):
             res.skipped += 1
-            res.notes.append(f"kept {art}: used by {used_by}")
+            if REGENERABLE[art.name]:
+                res.notes.append(f"kept {art}: its project is used by {user}")
             continue
         if not dry_run:
             try:
@@ -2627,13 +2647,11 @@ def cmd_archives(args: argparse.Namespace) -> int:
     problems: list[tuple[ArchiveRecord, str]] | None = None
     if args.verify and recs:
         if not have("rclone"):
-            print("error: --verify needs rclone (https://rclone.org/install)", file=sys.stderr)
-            return 1
+            raise RuntimeError("--verify needs rclone (https://rclone.org/install)")
         try:
             problems = verify_archives(recs)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-            print(f"error: could not verify: {exc}", file=sys.stderr)
-            return 1
+            raise RuntimeError(f"could not verify: {exc}") from exc
     if args.json:
         emit_json(
             "archives",
@@ -3601,12 +3619,14 @@ def main(argv: list[str] | None = None) -> int:
     rotate_logs()
     try:
         return args.func(args) if args.cmd else cmd_status(args)
-    except ManifestError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
     except BrokenPipeError:  # `diskguard report | head`
         sys.stdout = open(os.devnull, "w")  # noqa: SIM115 - the interpreter flushes it at exit
         return 0
+    except (ManifestError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        if _JSON_MODE:
+            emit_json(args.cmd, errors=[str(exc)])
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

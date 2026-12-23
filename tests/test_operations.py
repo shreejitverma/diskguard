@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,78 @@ def test_every_read_command_prints_exactly_one_json_document(
     for command in ("status", "worktrees", "models", "candidates", "history", "archives"):
         run_json(capsys, command)
     run_json(capsys, "report", "--min-mib", "0")
+
+
+@pytest.mark.parametrize(
+    ("command", "probe"),
+    [
+        ("status", "chrome_clone_roots"),
+        ("report", "known_spots"),
+        ("models", "hf_hub_dir"),
+        ("candidates", "has_file_newer_than"),
+        ("history", "read_history"),
+        ("archives", "read_manifest"),
+        ("doctor", "installed_jobs"),
+        ("worktrees", "process_cwds"),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(1, "Operation not permitted"),
+        RuntimeError("Operation not permitted"),
+        subprocess.CalledProcessError(1, ["Operation not permitted"]),
+        subprocess.TimeoutExpired(["Operation not permitted"], 1),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_failed_probe_ends_a_read_command_in_a_message_not_a_traceback(
+    env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    probe: str,
+    error: Exception,
+) -> None:
+    make_repo(env / "github/r")
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(dg, probe, broken)
+    options = ["--repo-days", "0"] if command == "candidates" else []
+    assert dg.main([command, *options]) == 1
+    assert "error: " in (err := capsys.readouterr().err) and "Operation not permitted" in err
+    assert "Operation not permitted" in run_json(capsys, command, *options, code=1)["errors"][0]
+
+
+@pytest.mark.parametrize("tool", ["ps", "lsof"])
+@pytest.mark.parametrize("trouble", ["hangs", "fails"])
+@pytest.mark.skipif(not dg.IS_MACOS, reason="Linux reads /proc")
+def test_unlisted_processes_fail_the_sweeps_and_keep_everything(
+    env: Path, monkeypatch: pytest.MonkeyPatch, tool: str, trouble: str
+) -> None:
+    wt = add_worktree(make_repo(env / "github/r"), "w")
+    backdate_worktree(wt)
+    project = env / "github/web"
+    (project / "node_modules").mkdir(parents=True)
+    (project / "package.json").write_text("{}")
+    age(project)
+    real_run = dg.run
+
+    def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] != tool:
+            return real_run(cmd, **kwargs)
+        if trouble == "hangs":
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="denied")
+
+    monkeypatch.setattr(dg, "run", run)
+    monkeypatch.setattr(dg, "_OPEN_FILES", None)
+    assert dg.main(["sweep", "--only", "worktrees,artifacts"]) == 1
+    assert all(dg.last_run(name).failures for name in ("worktrees", "artifacts"))  # type: ignore[union-attr]
+    assert wt.exists() and (project / "node_modules").exists()
+    assert dg.main(["worktrees"]) == 1
 
 
 def test_sweep_json_keeps_progress_off_stdout_and_sizes_a_dry_run(

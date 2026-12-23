@@ -76,19 +76,34 @@ def test_an_unknown_tar_is_refused(tmp_path: Path) -> None:
         dg._tar_flavor(str(fake))
 
 
-@pytest.mark.skipif(dg.IS_MACOS, reason="PID namespaces are a Linux feature")
-def test_container_is_refused_unless_allowed(
-    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("dry_run", [[], ["--dry-run"]])
+def test_every_sweep_is_refused_in_a_container_unless_allowed(
+    env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dry_run: list[str],
 ) -> None:
     """Every agent outside the container would look like no agent at all."""
-    monkeypatch.setattr(dg, "INITIAL_PID_NAMESPACE", "pid:[1]")
+    ran: list[str] = []
+    monkeypatch.setattr(
+        dg,
+        "SWEEPS",
+        {n: lambda dry, n=n: ran.append(n) or dg.Result(n) for n in dg.SWEEP_NAMES},
+    )
+    (tmp_path / "proc/self/ns").mkdir(parents=True)
+    (tmp_path / "proc/self/ns/pid").symlink_to("pid:[4026532201]")
+    monkeypatch.setattr(dg, "PROC", tmp_path / "proc")
+    monkeypatch.setattr(dg, "IS_MACOS", False)
     monkeypatch.setattr(dg, "_OPEN_FILES", None)
     monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, allow_container=False))
-    assert dg.main(["sweep", "--only", "worktrees,artifacts"]) == 1
-    assert capsys.readouterr().out.count("allow_container = true") == 2
+    assert dg.main(["sweep", *dry_run]) == 1
+    assert ran == []
+    assert capsys.readouterr().out.count("allow_container = true") == len(dg.SWEEP_NAMES)
     assert dg.check_in_use_detection().status == "fail"
     monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, allow_container=True))
-    assert dg.main(["sweep", "--only", "worktrees,artifacts"]) == 0
+    assert dg.main(["sweep", *dry_run]) == 0
+    assert ran == list(dg.SWEEP_NAMES)
 
 
 def test_install_refuses_a_program_the_scheduler_cannot_start(
@@ -121,6 +136,21 @@ def test_jobs_inherit_diskguard_overrides(env: Path, monkeypatch: pytest.MonkeyP
     assert "DISKGUARD_UNRELATED" not in environment
     unit = dg.systemd_units()["diskguard-daily.service"]
     assert 'Environment="DISKGUARD_STATE=/data/state $1"' in unit.splitlines()
+
+
+def test_jobs_get_absolute_paths_from_relative_overrides(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Schedulers start jobs in / or in the home folder."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISKGUARD_CONFIG", "./diskguard.toml")
+    monkeypatch.setenv("DISKGUARD_STATE", "state")
+    monkeypatch.setenv("DISKGUARD_REMOTE", "b2")
+    environment = dg.scheduled_environment()
+    here = Path.cwd()
+    assert environment["DISKGUARD_CONFIG"] == str(here / "diskguard.toml")
+    assert environment["DISKGUARD_STATE"] == str(here / "state")
+    assert environment["DISKGUARD_REMOTE"] == "b2"
 
 
 def parse_unit(text: str) -> configparser.ConfigParser:

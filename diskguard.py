@@ -33,6 +33,7 @@ import fnmatch
 import functools
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -60,7 +61,13 @@ GiB = 1024**3
 
 # ---------------------------------------------------------------- configuration
 
-CONFIG_PATH = Path(os.environ.get("DISKGUARD_CONFIG", HOME / ".config/diskguard/config.toml"))
+
+def _env_path(var: str, default: Path) -> Path:
+    value = os.environ.get(var)
+    return Path(value).expanduser() if value else default
+
+
+CONFIG_PATH = _env_path("DISKGUARD_CONFIG", HOME / ".config/diskguard/config.toml")
 
 # Path fragments that identify a git worktree created by an AI coding agent.
 # A linked worktree whose path contains one of these is eligible for the
@@ -93,7 +100,6 @@ class Config:
     derived_data_idle_days: float = 21.0
     chrome_clone_min_age_min: float = 10.0
     partial_download_idle_days: float = 3.0
-    uv_cache_cap_gib: float = 30.0
     npm_cache_cap_gib: float = 8.0
     pip_cache_cap_gib: float = 5.0
     go_cache_cap_gib: float = 5.0
@@ -138,12 +144,20 @@ ENV_OVERRIDES = {
 }
 
 
+def _config_path(name: str, value: str) -> Path:
+    """A path from the config file, which scheduled jobs read from another folder."""
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ConfigError(f"{name}: expected an absolute path or one under ~/, got {value!r}")
+    return path
+
+
 def _coerce(name: str, value: object, default: object, *, from_env: bool = False) -> object:
     """Convert a TOML/env value to the type of the field's default, or raise."""
     if isinstance(default, Path):
         if not isinstance(value, str) or not value.strip():
             raise ConfigError(f"{name}: expected a non-empty path string, got {value!r}")
-        return Path(value).expanduser()
+        return Path(value).expanduser() if from_env else _config_path(name, value)
     if isinstance(default, bool):
         if not isinstance(value, bool):
             raise ConfigError(f"{name}: expected true or false, got {value!r}")
@@ -173,30 +187,33 @@ def _coerce(name: str, value: object, default: object, *, from_env: bool = False
         if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
             raise ConfigError(f"{name}: expected a list of non-empty strings, got {value!r}")
         if name == "scan_roots":
-            return tuple(Path(v).expanduser() for v in value)
+            return tuple(_config_path(name, v) for v in value)
         return tuple(value)
     raise ConfigError(f"{name}: unsupported field type")  # pragma: no cover
 
 
 def load_config(path: Path = CONFIG_PATH, env: dict[str, str] | None = None) -> Config:
     """Defaults, then the TOML file, then DISKGUARD_* environment variables.
-    Unknown keys and wrong types are errors, never silently ignored."""
+    Unknown keys, wrong types and a missing file that DISKGUARD_CONFIG names are
+    errors, never silently ignored."""
     env = dict(os.environ) if env is None else env
     base = Config()
     fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(Config)}
     values: dict[str, object] = {}
-    if path.exists() or path.is_symlink():
-        try:
-            data = tomllib.loads(path.read_text())
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+    try:
+        data = tomllib.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        optional = not env.get("DISKGUARD_CONFIG") and not path.is_symlink()
+        if not (optional and isinstance(exc, FileNotFoundError)):
             raise ConfigError(f"{path}: {exc}") from None
-        unknown = sorted(set(data) - set(fields))
-        if unknown:
-            raise ConfigError(
-                f"{path}: unknown key(s) {', '.join(unknown)}; valid keys: {', '.join(fields)}"
-            )
-        for key, value in data.items():
-            values[key] = _coerce(key, value, fields[key])
+        data = {}
+    unknown = sorted(set(data) - set(fields))
+    if unknown:
+        raise ConfigError(
+            f"{path}: unknown key(s) {', '.join(unknown)}; valid keys: {', '.join(fields)}"
+        )
+    for key, value in data.items():
+        values[key] = _coerce(key, value, fields[key])
     for var, key in ENV_OVERRIDES.items():
         if env.get(var):
             values[key] = _coerce(key, env[var], fields[key], from_env=True)
@@ -389,22 +406,23 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _from_hex_escapes(escapes: str) -> str:
+    """The text that a run of \\xNN escapes stands for."""
+    return bytes.fromhex(escapes.replace("\\x", "")).decode("utf-8", "surrogateescape")
+
+
 def _lsof_names(stdout: str) -> tuple[str, ...]:
     """Absolute paths in `lsof -Fn` output, with lsof's \\xNN escapes decoded."""
-
-    def decode(m: re.Match[str]) -> str:
-        return bytes.fromhex(m[0].replace("\\x", "")).decode("utf-8", "surrogateescape")
-
     return tuple(
-        re.sub(r"(?:\\x[0-9a-f]{2})+", decode, line[1:])
+        re.sub(r"(?:\\x[0-9a-f]{2})+", lambda m: _from_hex_escapes(m[0]), line[1:])
         for line in stdout.splitlines()
         if line.startswith("n/")
     )
 
 
-# lsof escapes every non-ASCII byte in the C locale, which is what launchd jobs
+# lsof and ps escape every non-ASCII byte in the C locale, which is what launchd jobs
 # get, so without this a busy ~/Projekte/Büro would look idle to a scheduled sweep.
-LSOF_ENV = {"LC_ALL": "en_US.UTF-8"}
+UTF8_ENV = {"LC_ALL": "en_US.UTF-8"}
 
 
 PROC = Path("/proc")
@@ -436,9 +454,10 @@ def _proc_cwds() -> set[str]:
 
 
 def _proc_open_files() -> set[str]:
-    """Open and memory-mapped files from /proc. Mappings matter: a loaded shared
-    library or an mmapped model has no file descriptor left."""
-    found = set()
+    """Open and memory-mapped files and working directories from /proc, the same
+    evidence as lsof. Mappings matter: a loaded shared library or an mmapped model
+    has no file descriptor left."""
+    found = _proc_cwds()
     for pid in PROC.glob("[0-9]*"):
         with contextlib.suppress(OSError):
             for fd in os.scandir(pid / "fd"):
@@ -456,7 +475,7 @@ def process_cwds() -> set[Path]:
     """Current working directories of every process we can see. Raises rather than
     returning an empty set, because an empty set would disable every in-use check."""
     if IS_MACOS:
-        r = run(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"], check=False, timeout=120, env=LSOF_ENV)
+        r = run(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"], check=False, timeout=120, env=UTF8_ENV)
         names: Iterable[str] = _lsof_names(r.stdout)
     else:
         require_visible_processes()
@@ -481,7 +500,7 @@ def open_files(max_age: float = 5.0) -> tuple[str, ...]:
     if _OPEN_FILES is not None and max_age > 0 and now - _OPEN_FILES[0] <= max_age:
         return _OPEN_FILES[1]
     if IS_MACOS:
-        r = run(["lsof", "-nP", "-Fn", "-w"], check=False, timeout=300, env=LSOF_ENV)
+        r = run(["lsof", "-nP", "-Fn", "-w"], check=False, timeout=300, env=UTF8_ENV)
         paths = _lsof_names(r.stdout)
         if r.returncode not in (0, 1) or not paths:
             raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
@@ -552,6 +571,23 @@ class Result:
     def fail(self, message: str) -> None:
         """Record something that should have worked: shown, and makes the run exit 1."""
         self.failures.append(message)
+
+    def report_unreadable(self, folders: list[str]) -> None:
+        """Say which folders a search could not enter: a scan root is a failure."""
+        roots = {str(root) for root in CFG.scan_roots}
+        for folder in sorted(roots.intersection(folders)):
+            self.fail(
+                f"cannot read scan root {folder}; on macOS a scheduled job may need disk access"
+            )
+        if inner := [f for f in folders if f not in roots]:
+            self.notes.append(
+                f"{len(inner)} folders cannot be read and were not searched: {inner[0]}"
+            )
+
+    def print_problems(self) -> None:
+        for kind, messages in (("error", self.failures), ("note", self.notes)):
+            for message in messages:
+                print(f"{kind}: {message}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- sweep: chrome
@@ -748,6 +784,18 @@ GIT_OPERATIONS = (
 )
 
 
+def _has_submodules(path: Path, gitdir: Path) -> bool:
+    """Whether git refuses to remove this worktree because of submodules: one is
+    checked out, or its git folder is still there."""
+    if (gitdir / "modules").is_dir():
+        return True
+    staged = run(["git", "-C", str(path), "ls-files", "--stage", "-z"], check=False).stdout
+    return any(
+        entry.startswith("160000 ") and (path / entry.partition("\t")[2] / ".git").exists()
+        for entry in staged.split("\0")
+    )
+
+
 def worktree_blockers(path: Path, repo: Path) -> list[str]:
     """Why removing this worktree could lose data; empty means it is safe.
     `git worktree remove` deletes ignored files, so those count unless they are
@@ -769,6 +817,8 @@ def worktree_blockers(path: Path, repo: Path) -> list[str]:
     gitdir = _gitfile_gitdir(path / ".git")
     if gitdir is not None:
         blockers += [f"{what} in progress" for f, what in GIT_OPERATIONS if (gitdir / f).exists()]
+        if _has_submodules(path, gitdir):
+            blockers.append("has submodules, and git does not remove such worktrees")
     head = run([*git, "symbolic-ref", "-q", "HEAD"], check=False)
     if head.returncode != 0:  # detached: commits may live only in this worktree's reflog
         sha = run([*git, "rev-parse", "HEAD"], check=False).stdout.strip()
@@ -782,24 +832,43 @@ def worktree_blockers(path: Path, repo: Path) -> list[str]:
     return blockers
 
 
-def iter_repos(roots: Iterable[Path], depth: int = 2) -> Iterator[Path]:
+def _is_repo(folder: Path) -> bool:
+    """Whether folder has a .git directory. Raises if that cannot be told."""
+    try:
+        return stat.S_ISDIR((folder / ".git").stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def iter_repos(roots: Iterable[Path], unreadable: list[str], depth: int = 2) -> Iterator[Path]:
     """Git repositories (with a .git directory) at most `depth` levels below each
-    root, e.g. ~/github/<repo> and ~/github/<org>/<repo>. Does not enter repos."""
+    root, e.g. ~/github/<repo> and ~/github/<org>/<repo>. Does not enter repos.
+    Folders that cannot be searched are appended to unreadable."""
     for root in roots:
-        if not root.is_dir():
-            continue
         frontier = [root]
         for _ in range(depth):
             nxt = []
             for d in frontier:
-                with contextlib.suppress(OSError):
-                    for child in sorted(d.iterdir()):
-                        if not child.is_dir() or child.is_symlink():
-                            continue
-                        if (child / ".git").is_dir():
-                            yield child
-                        elif not child.name.startswith("."):
-                            nxt.append(child)
+                try:
+                    with os.scandir(d) as entries:
+                        children = sorted(
+                            Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)
+                        )
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    unreadable.append(str(d))
+                    continue
+                for child in children:
+                    try:
+                        repo = _is_repo(child)
+                    except OSError:
+                        unreadable.append(str(child))
+                        continue
+                    if repo:
+                        yield child
+                    elif not child.name.startswith("."):
+                        nxt.append(child)
             frontier = nxt
 
 
@@ -822,38 +891,50 @@ class WorktreeState:
         return self.blockers[0] + more if self.blockers else ""
 
 
-def classify_worktree(repo: Path, wt: Worktree, cwds: set[Path], now: float) -> WorktreeState:
+def classify_worktree(
+    repo: Path, wt: Worktree, cwds: set[Path], commands: str, jobs_known: bool, now: float
+) -> WorktreeState:
+    """commands is the text of all running and scheduled commands; without
+    jobs_known some scheduled ones are missing from it, so nothing is removable."""
     idle = age_days(worktree_last_activity(wt.path), now)
     if wt.locked:
         return WorktreeState(repo, wt, "locked", idle)
-    if in_use(wt.path, cwds):
+    if in_use(wt.path, cwds) or names_path(commands, wt.path):
         return WorktreeState(repo, wt, "in-use", idle)
     if idle < CFG.worktree_idle_days:
         return WorktreeState(repo, wt, "recent", idle)
     blockers = worktree_blockers(wt.path, repo)
+    if not jobs_known:
+        blockers.append("a scheduled job that cannot be read may use it")
     if blockers:
         return WorktreeState(repo, wt, "unsafe", idle, tuple(blockers))
     return WorktreeState(repo, wt, "removable", idle)
 
 
-def agent_worktrees(cwds: set[Path], now: float, errors: list[str]) -> Iterator[WorktreeState]:
-    """Every agent worktree with its verdict. Repositories git cannot read are
-    appended to errors, so that they are never mistaken for having none."""
-    for repo in iter_repos(CFG.scan_roots):
+def agent_worktrees(res: Result, now: float) -> Iterator[WorktreeState]:
+    """Every agent worktree with its verdict. Folders, repositories and scheduled jobs
+    that cannot be read go to res, so that they are never mistaken for having none."""
+    cwds = process_cwds()
+    unread_jobs: list[str] = []
+    commands = process_commands() + "\n" + scheduled_commands(unread_jobs)
+    res.failures += unread_jobs
+    unreadable: list[str] = []
+    for repo in iter_repos(CFG.scan_roots, unreadable):
         try:
             trees = list_worktrees(repo) if has_worktrees(repo) else []
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-            errors.append(str(exc))
+            res.fail(str(exc))
             continue
         for wt in trees:
             if wt.path == repo or not is_agent_worktree(wt.path) or not wt.path.exists():
                 continue
             try:
-                yield classify_worktree(repo, wt, cwds, now)
+                yield classify_worktree(repo, wt, cwds, commands, not unread_jobs, now)
             except FileNotFoundError:
                 continue
             except (OSError, subprocess.TimeoutExpired) as exc:
                 yield WorktreeState(repo, wt, "unsafe", 0.0, (f"cannot inspect: {exc}",))
+    res.report_unreadable(unreadable)
 
 
 def sweep_agent_worktrees(dry_run: bool) -> Result:
@@ -862,7 +943,7 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
     so every commit stays reachable."""
     res = Result("agent-worktrees")
     touched: set[Path] = set()
-    for st in agent_worktrees(process_cwds(), time.time(), res.failures):
+    for st in agent_worktrees(res, time.time()):
         if st.verdict != "removable":
             res.skipped += 1
             if st.blockers and st.blockers[0].startswith(GIT_STATUS_FAILED):
@@ -927,19 +1008,20 @@ def common_ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, 
 
 
 def cmd_worktrees(args: argparse.Namespace) -> int:
-    errors: list[str] = []
+    res = Result("worktrees")
     states = sorted(
-        agent_worktrees(process_cwds(), time.time(), errors),
+        agent_worktrees(res, time.time()),
         key=lambda s: (s.verdict != "removable", -s.idle_days),
     )
     counts = collections.Counter(st.verdict for st in states)
     sizes = measure([st.tree.path for st in states]) if args.sizes else {}
-    code = 1 if errors else 0
+    code = 1 if res.failures else 0
     if args.json:
         emit_json(
             "worktrees",
             counts=counts,
-            errors=errors,
+            errors=res.failures,
+            notes=res.notes,
             worktrees=[
                 {
                     "repo": st.repo,
@@ -954,8 +1036,7 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
             ],
         )
         return code
-    for error in errors:
-        print(f"error: {error}", file=sys.stderr)
+    res.print_problems()
     if not states:
         print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
         return code
@@ -1130,7 +1211,7 @@ def _in_idle_agent_worktree(art: Path, cwds: set[Path], now: float) -> bool:
     return age_days(worktree_last_activity(root), now) >= CFG.worktree_idle_days
 
 
-SYSTEM_JOB_FOLDERS = tuple(
+SYSTEM_JOB_SOURCES = tuple(
     map(
         Path,
         (
@@ -1139,41 +1220,104 @@ SYSTEM_JOB_FOLDERS = tuple(
             "/etc/systemd/system",
             "/etc/systemd/user",
             "/etc/cron.d",
+            "/etc/crontab",
         ),
     )
 )
 
 
+def _plist_strings(value: object) -> Iterator[str]:
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield str(key)
+            yield from _plist_strings(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _plist_strings(inner)
+    else:
+        yield str(value)
+
+
 def _job_text(path: Path) -> str:
     raw = path.read_bytes()
     if path.suffix == ".plist":
-        return json.dumps(plistlib.loads(raw), default=str, ensure_ascii=False)
-    return raw.decode(errors="replace")
+        return "\n".join(_plist_strings(plistlib.loads(raw)))
+    return raw.decode(errors="surrogateescape")
 
 
-def scheduled_commands() -> str:
-    """Text of every launchd job, systemd unit and cron table we can read. A job that
-    runs hourly from a project's .venv leaves no process to find between runs, so
-    an artifact of a project named here is in use even when nothing has it open."""
-    own = (
+def _job_texts(source: Path, unread: list[str]) -> Iterator[str]:
+    """Text of the job file source, or of every one in the folder source. What
+    exists but cannot be read or parsed is appended to unread."""
+
+    def failed(exc: OSError) -> None:
+        if not isinstance(exc, FileNotFoundError):
+            unread.append(f"{exc.filename}: {exc.strerror}")
+
+    tree = (
+        (Path(folder, name) for name in names)
+        for folder, _, names in os.walk(source, onerror=failed)
+    )
+    for path in [source] if os.path.isfile(source) else itertools.chain.from_iterable(tree):
+        if path.suffix not in {".plist", ".service", ".conf", ""}:
+            continue
+        try:
+            if stat.S_ISREG(path.stat().st_mode):
+                yield _job_text(path)
+        except FileNotFoundError:
+            continue
+        except Exception as exc:  # plistlib leaks whatever its XML parser raises
+            unread.append(f"{path}: {exc}")
+
+
+def _crontab(unread: list[str]) -> str:
+    if not have("crontab"):
+        return ""
+    try:
+        r = run(["crontab", "-l"], check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        unread.append(f"crontab -l: {exc}")
+        return ""
+    if r.returncode != 0 and "no crontab for" not in r.stderr:
+        unread.append(f"crontab -l: exit {r.returncode}: {r.stderr.strip()[:200]}")
+    return r.stdout
+
+
+def _unescape(text: str) -> str:
+    """Job text as the shell or systemd reads it: `My\\ App`, `My\\x20App` and
+    `"My App"` become `My App`, and `%%` and `$$` one character."""
+
+    def plain(m: re.Match[str]) -> str:
+        return _from_hex_escapes(m["hex"]) if m["hex"] else m["char"] or m["twice"] or ""
+
+    return re.sub(
+        r"""(?P<hex>(?:\\x[0-9a-fA-F]{2})+)|\\(?P<char>.)|(?P<twice>[%$])(?P=twice)|["']""",
+        plain,
+        text,
+    )
+
+
+def scheduled_commands(failures: list[str]) -> str:
+    """Text of every launchd job, systemd unit and cron table we can read, both as
+    written and unescaped. A job that runs hourly from a project's .venv leaves no
+    process to find between runs, so an artifact of a project named here is in use
+    even when nothing has it open. One of the user's own sources that cannot be read
+    is appended to failures; jobs of other accounts may be private, and that is fine."""
+    unread: list[str] = []
+    texts = [_crontab(unread)]
+    for folder in (
         HOME / "Library/LaunchAgents",
         HOME / ".config/systemd/user",
         HOME / ".local/share/systemd/user",
-    )
-    texts: list[str] = []
-    for folder in (*own, *SYSTEM_JOB_FOLDERS):
-        for path in folder.rglob("*"):
-            if not path.is_file() or path.suffix not in {".plist", ".service", ".conf", ""}:
-                continue
-            try:
-                texts.append(_job_text(path))
-            except (OSError, ValueError, plistlib.InvalidFileException) as exc:
-                if folder in own:  # other accounts' jobs may be private, and that is fine
-                    log(f"  warning: cannot read {path}: {exc}")
-    if have("crontab"):
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            texts.append(run(["crontab", "-l"], check=False, timeout=30).stdout)
+    ):
+        texts += _job_texts(folder, unread)
+    failures += [
+        f"cannot read scheduled jobs, so worktrees and dependency installs are kept: {source}"
+        for source in unread
+    ]
+    for source in SYSTEM_JOB_SOURCES:
+        texts += _job_texts(source, [])
     text = "\n".join(texts)
+    text += "\n" + _unescape(text)
     for spelling in ("${HOME}/", "$HOME/", "%h/"):
         text = text.replace(spelling, f"{HOME}/")
     return re.sub(r"(?<![\w/.])~/", lambda _: f"{HOME}/", text)
@@ -1184,7 +1328,7 @@ def process_commands() -> str:
     /x/.venv/bin/python from another folder may hold nothing under .venv open:
     that path is a link to an interpreter elsewhere."""
     if IS_MACOS:
-        return run(["ps", "-axww", "-o", "command="], timeout=60).stdout
+        return run(["ps", "-axww", "-o", "command="], timeout=60, env=UTF8_ENV).stdout
     lines = []
     for path in PROC.glob("[0-9]*/cmdline"):
         with contextlib.suppress(OSError):
@@ -1245,10 +1389,12 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
     git repo are also kept while the repo itself has recent git activity, so an
     untouched package in an active monorepo keeps its install. Inside an idle
     agent worktree the shorter worktree_idle_days applies. An artifact that a
-    process has open or a scheduled job names is always kept."""
+    process has open or a scheduled job names is always kept, and so is every
+    dependency dir while some scheduled job cannot be read."""
     res = Result("stale-artifacts")
     cwds = {_resolve(c) for c in process_cwds()}
-    scheduled = scheduled_commands()
+    scheduled = scheduled_commands(res.failures)
+    jobs_known = not res.failures
     now = time.time()
     unreadable: list[str] = []
     for art in find_regenerable(CFG.scan_roots, unreadable):
@@ -1260,7 +1406,7 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
             res.skipped += 1
             res.notes.append(f"kept {art}: cannot inspect: {exc}")
             continue
-        if not stale:
+        if not stale or (REGENERABLE[art.name] and not jobs_known):
             res.skipped += 1
             continue
         used_by = (
@@ -1285,11 +1431,7 @@ def sweep_stale_artifacts(dry_run: bool) -> Result:
         res.take(art)
         if REGENERABLE[art.name]:
             res.notes.append(f"{'would remove' if dry_run else 'removed'} {art}")
-    roots = {str(root) for root in CFG.scan_roots}
-    for folder in roots.intersection(unreadable):
-        res.fail(f"cannot read scan root {folder}; on macOS a scheduled job may need disk access")
-    if inner := [f for f in unreadable if f not in roots]:
-        res.notes.append(f"{len(inner)} folders cannot be read and were not searched: {inner[0]}")
+    res.report_unreadable(unreadable)
     return res
 
 
@@ -1435,9 +1577,7 @@ def sweep_caches(dry_run: bool) -> Result:
     elif have("docker"):
         res.notes.append("docker is installed but not answering; its images were not pruned")
     if have("uv"):
-        # Above the cap also drop wheels that a download brings back (--ci).
-        big = cache_over_cap(tool_output_path(["uv", "cache", "dir"]), CFG.uv_cache_cap_gib)
-        steps.append(("uv cache prune", ["uv", "cache", "prune", *(["--ci"] if big else [])]))
+        steps.append(("uv cache prune", ["uv", "cache", "prune"]))
     npm_cache = HOME / ".npm/_cacache"
     if have("npm") and cache_over_cap(npm_cache, CFG.npm_cache_cap_gib):
         steps.append(("npm cache", ["npm", "cache", "clean", "--force"]))
@@ -1475,11 +1615,6 @@ def sweep_caches(dry_run: bool) -> Result:
 
 
 # ---------------------------------------------------------------- models
-
-
-def _env_path(var: str, default: Path) -> Path:
-    value = os.environ.get(var)
-    return Path(value).expanduser() if value else default
 
 
 def hf_hub_dir() -> Path:
@@ -1607,33 +1742,46 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
-def partial_downloads() -> Iterator[Path]:
-    """Leftovers of interrupted model downloads. Neither store ever loads one."""
-    hub = hf_hub_dir()
-    yield from hub.glob("*--*/blobs/*.incomplete")
-    yield from (ollama_dir() / "blobs").glob("sha256-*-partial*")
+def partial_downloads() -> Iterator[list[Path]]:
+    """Leftovers of interrupted model downloads, as the files of one download each.
+    Neither store ever loads one. Ollama keeps the data in sha256-X-partial and a
+    small record per part in sha256-X-partial-N."""
+    for part in hf_hub_dir().glob("*--*/blobs/*.incomplete"):
+        yield [part]
+    ollama: dict[str, list[Path]] = {}
+    for part in sorted((ollama_dir() / "blobs").glob("sha256-*-partial*")):
+        ollama.setdefault(part.name.partition("-partial")[0], []).append(part)
+    yield from ollama.values()
 
 
 def sweep_partial_downloads(dry_run: bool) -> Result:
     """Delete model downloads abandoned for partial_download_idle_days. The only
-    loss is the chance to resume, and an active download keeps its mtime fresh."""
+    loss is the chance to resume. A download counts as a whole: an active one keeps
+    writing somewhere, but not to the parts it has finished."""
     res = Result("partial-downloads")
     now = time.time()
-    for part in partial_downloads():
+    for parts in partial_downloads():
         try:
-            idle = age_days(part.lstat().st_mtime, now)
-            if idle < CFG.partial_download_idle_days or open_paths_under(part):
-                res.skipped += 1
-                continue
-            if not dry_run:
-                part.unlink()
+            idle = age_days(max(p.lstat().st_mtime for p in parts), now)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            res.fail(f"{part}: {exc}")
+            res.fail(f"{parts[0]}: {exc}")
             continue
-        res.take(part)
-        res.notes.append(f"{'would remove' if dry_run else 'removed'} {part}")
+        if idle < CFG.partial_download_idle_days or any(open_paths_under(p) for p in parts):
+            res.skipped += len(parts)
+            continue
+        for part in parts:
+            try:
+                if not dry_run:
+                    part.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                res.fail(f"{part}: {exc}")
+                continue
+            res.take(part)
+            res.notes.append(f"{'would remove' if dry_run else 'removed'} {part}")
     return res
 
 
@@ -1723,6 +1871,8 @@ def run_sweep(name: str, dry_run: bool) -> Result:
             return Result(name, notes=["already running in another process; skipped"])
         before = free_bytes()
         try:
+            if not IS_MACOS:
+                require_visible_processes()
             res = SWEEPS[name](dry_run)
         except Exception as exc:
             res = Result(name, failures=[f"{type(exc).__name__}: {exc}"])
@@ -2473,8 +2623,7 @@ def verify_archives(recs: list[ArchiveRecord]) -> list[tuple[ArchiveRecord, str]
 
 
 def cmd_archives(args: argparse.Namespace) -> int:
-    recs = [r for r in read_manifest() if args.match.lower() in r.path.lower()]
-    recs.sort(key=lambda r: r.created)
+    recs = sorted(read_manifest(), key=lambda r: r.created)
     problems: list[tuple[ArchiveRecord, str]] | None = None
     if args.verify and recs:
         if not have("rclone"):
@@ -2497,7 +2646,7 @@ def cmd_archives(args: argparse.Namespace) -> int:
         )
         return 1 if problems else 0
     if not recs:
-        print("0 archives recorded" + (f" matching {args.match!r}" if args.match else ""))
+        print("0 archives recorded")
         return 0
     print(
         f"{len(recs)} archives, {fmt(sum(r.bytes for r in recs))} on {CFG.remote} "
@@ -2508,11 +2657,8 @@ def cmd_archives(args: argparse.Namespace) -> int:
         for rec, problem in problems:
             print(f"PROBLEM\t{problem}\t{rec.remote}")
         return 1 if problems else 0
-    shown = recs[-args.limit :] if args.limit else recs
-    if len(shown) < len(recs):
-        print(f"newest {len(shown)} of {len(recs)}; --limit 0 lists all, a word filters by path")
     print("path\tsize\tcreated")
-    for r in shown:
+    for r in recs:
         print(f"{tilde(r.path)}\t{fmt(r.bytes)}\t{r.created}")
     print("next: `diskguard restore <path>`, or `diskguard archives --verify` to check them all")
     return 0
@@ -2574,20 +2720,33 @@ def has_file_newer_than(root: Path, cutoff: float) -> bool:
 
 def has_worktrees(repo: Path) -> bool:
     """Whether linked worktrees depend on repo's .git. Read from git's own registry
-    folder, so it also holds for a repository that git refuses to open."""
-    registry = repo / ".git/worktrees"
-    return registry.is_dir() and any(registry.iterdir())
+    folder, so it also holds for a repository that git refuses to open. Raises if
+    the registry cannot be read."""
+    try:
+        with os.scandir(repo / ".git/worktrees") as registry:
+            return any(registry)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
-def cold_candidates(repo_days: float, download_days: float) -> list[tuple[Path, float, str]]:
+def cold_candidates(
+    repo_days: float, download_days: float, res: Result
+) -> list[tuple[Path, float, str]]:
+    """Paths worth archiving. Folders that cannot be read go to res."""
     now = time.time()
     out: list[tuple[Path, float, str]] = []
-    for repo in iter_repos(CFG.scan_roots):
-        if has_worktrees(repo):
+    unreadable: list[str] = []
+    for repo in iter_repos(CFG.scan_roots, unreadable):
+        try:
+            if has_worktrees(repo):
+                continue
+            idle = age_days(repo_last_activity(repo), now)
+        except OSError:
+            unreadable.append(str(repo))
             continue
-        idle = age_days(repo_last_activity(repo), now)
         if idle >= repo_days and not has_file_newer_than(repo, now - repo_days * 86400):
             out.append((repo, idle, "repo"))
+    res.report_unreadable(unreadable)
     downloads = HOME / "Downloads"
     if downloads.is_dir():
         for item in sorted(downloads.iterdir()):
@@ -2603,19 +2762,24 @@ def cold_candidates(repo_days: float, download_days: float) -> list[tuple[Path, 
 
 
 def cmd_candidates(args: argparse.Namespace) -> int:
-    cands = cold_candidates(args.repo_days, args.download_days)
+    res = Result("candidates")
+    cands = cold_candidates(args.repo_days, args.download_days, res)
+    code = 1 if res.failures else 0
     if args.json:
         emit_json(
             "candidates",
+            errors=res.failures,
+            notes=res.notes,
             candidates=[
                 {"kind": kind, "path": path, "idle_days": round(idle, 1)}
                 for path, idle, kind in cands
             ],
         )
-        return 0
+        return code
+    res.print_problems()
     if not cands:
         print("0 cold candidates")
-        return 0
+        return code
     print(
         f"{len(cands)} cold candidates (repos idle >= {args.repo_days:g}d, "
         f"downloads unused >= {args.download_days:g}d)"
@@ -2624,7 +2788,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     for path, idle, kind in cands:
         print(f"{kind}\t{idle:.0f}\t{path}")
     print("next: `diskguard archive <path>...` (add --dry-run to preview)")
-    return 0
+    return code
 
 
 # ---------------------------------------------------------------- status
@@ -3038,7 +3202,6 @@ CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults 
 # derived_data_idle_days = 21
 # chrome_clone_min_age_min = 10
 # partial_download_idle_days = 3    # abandoned Hugging Face and Ollama downloads
-# uv_cache_cap_gib = 30             # above it, also drop wheels that can be downloaded again
 # npm_cache_cap_gib = 8             # above this cap and the next two, clear the cache
 # pip_cache_cap_gib = 5
 # go_cache_cap_gib = 5
@@ -3105,8 +3268,11 @@ SCHEDULED_PATH = ":".join(
 
 def scheduled_environment() -> dict[str, str]:
     """What the jobs run with. DISKGUARD_* overrides are carried over, or the jobs
-    would sweep and keep state somewhere other than where you look for it."""
+    would sweep and keep state somewhere other than where you look for it. Paths
+    become absolute, because schedulers start jobs in another folder."""
     carried = {v: os.environ[v] for v in ("DISKGUARD_CONFIG", *ENV_OVERRIDES) if os.environ.get(v)}
+    for var in carried.keys() & {"DISKGUARD_CONFIG", "DISKGUARD_STATE"}:
+        carried[var] = str(Path(carried[var]).expanduser().absolute())
     return {"PATH": SCHEDULED_PATH, "HOME": str(HOME), **carried}
 
 
@@ -3235,7 +3401,7 @@ def stale_jobs() -> list[str]:
         try:
             raw = path.read_bytes()
             return plistlib.loads(raw) if path.suffix == ".plist" else raw.decode()
-        except (OSError, ValueError, plistlib.InvalidFileException):
+        except Exception:  # plistlib leaks whatever its XML parser raises
             return None
 
     if IS_MACOS:
@@ -3340,12 +3506,6 @@ def _nonneg_float(raw: str) -> float:
     return value
 
 
-def _count(raw: str) -> int:
-    if not raw.isdecimal():
-        raise argparse.ArgumentTypeError(f"expected a whole number >= 0, got {raw!r}")
-    return int(raw)
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="diskguard", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -3397,8 +3557,6 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--to", help="restore under this directory instead of the original parent")
     r.set_defaults(func=cmd_restore)
     al = sub.add_parser("archives", parents=[as_json], help="list or verify archived paths")
-    al.add_argument("match", nargs="?", default="", help="only paths containing this text")
-    al.add_argument("--limit", type=_count, default=50, help="newest N in the listing; 0 for all")
     al.add_argument(
         "--verify", action="store_true", help="check each against the remote's MD5; 1 on a problem"
     )

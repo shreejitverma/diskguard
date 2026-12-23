@@ -5,15 +5,18 @@ from __future__ import annotations
 import fcntl
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import diskguard as dg
-from conftest import OLD, add_worktree, age, backdate_worktree, git, make_repo
+from conftest import OLD, add_worktree, age, backdate_worktree, fake_tool, git, make_repo
 
 
 def ignoring_repo(env: Path, *patterns: str) -> Path:
@@ -53,6 +56,23 @@ def test_in_use_sees_non_ascii_paths_in_the_c_locale(
             proc.kill()
 
 
+def test_open_files_include_working_directories(env: Path, tmp_path: Path) -> None:
+    """The check right before a deletion must see a shell that only sits in a folder."""
+    project = tmp_path / "project"
+    project.mkdir()
+    with subprocess.Popen(
+        [sys.executable, "-c", "print('up', flush=True); import time; time.sleep(60)"],
+        cwd=project,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
+            assert project.resolve() in dg.open_paths_under(project, max_age=0)
+        finally:
+            proc.kill()
+
+
 def test_lsof_escapes_are_decoded() -> None:
     assert dg._lsof_names("p1\nn/a/B\\xc3\\xbcro\nn/b\nnpipe\n") == ("/a/Büro", "/b")
 
@@ -84,13 +104,114 @@ def test_artifact_named_by_a_launch_agent_is_kept(env: Path) -> None:
     (agents / "job.plist").write_bytes(
         plistlib.dumps({"Label": "job", "ProgramArguments": [str(python), "run.py"]})
     )
-    (agents / "broken.plist").write_text("not a plist")
 
     res = dg.sweep_stale_artifacts(dry_run=False)
 
     assert (env / "github/nightly/.venv").exists()
     assert not (env / "github/plain/.venv").exists()
     assert any("used by a scheduled job" in n for n in res.notes)
+    assert res.failures == []
+
+
+def broken_plist(env: Path, tmp_path: Path) -> str:
+    path = env / "Library/LaunchAgents/broken.plist"
+    path.parent.mkdir(parents=True)
+    path.write_text("not a plist")
+    return str(path)
+
+
+def torn_plist(env: Path, tmp_path: Path) -> str:
+    path = env / "Library/LaunchAgents/torn.plist"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(plistlib.dumps({"Label": "job"})[:-20])
+    return str(path)
+
+
+def unreadable_unit(env: Path, tmp_path: Path) -> str:
+    path = env / ".config/systemd/user/job.service"
+    path.parent.mkdir(parents=True)
+    path.write_text("[Service]\n")
+    path.chmod(0)
+    return str(path)
+
+
+def unreadable_folder(env: Path, tmp_path: Path) -> str:
+    path = env / ".config/systemd/user"
+    path.mkdir(parents=True)
+    path.chmod(0)
+    return str(path)
+
+
+def denied_crontab(env: Path, tmp_path: Path) -> str:
+    fake_tool(tmp_path / "cron", "crontab", "echo 'Operation not permitted' >&2; exit 1")
+    return "crontab -l: exit 1: Operation not permitted"
+
+
+def hung_crontab(env: Path, tmp_path: Path) -> str:
+    fake_tool(tmp_path / "cron", "crontab", "exec sleep 30")
+    return "timed out"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [broken_plist, torn_plist, unreadable_unit, unreadable_folder, denied_crontab, hung_crontab],
+)
+def test_unreadable_schedule_keeps_installs_and_worktrees_and_fails(
+    env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: Callable[[Path, Path], str],
+) -> None:
+    """The job nobody can read may be the one that runs from this .venv."""
+    if source in (unreadable_unit, unreadable_folder) and os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    project = env / "github/proj"
+    for name in (".venv", "__pycache__"):
+        (project / name).mkdir(parents=True)
+    (project / "pyproject.toml").write_text("")
+    age(project)
+    wt = add_worktree(make_repo(env / "github/r"), "w")
+    backdate_worktree(wt)
+    named = source(env, tmp_path)
+    real_run = dg.run
+
+    def impatient(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "crontab" and source is hung_crontab:
+            kwargs["timeout"] = 0.2
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(dg, "run", impatient)
+    try:
+        res = dg.sweep_stale_artifacts(dry_run=False)
+        assert (project / ".venv").exists()
+        assert not (project / "__pycache__").exists()
+        assert len(res.failures) == 1 and named in res.failures[0]
+
+        res = dg.sweep_agent_worktrees(dry_run=False)
+        assert wt.exists()
+        assert len(res.failures) == 1 and named in res.failures[0]
+        assert dg.main(["worktrees"]) == 1
+        assert named in capsys.readouterr().err
+    finally:
+        for path in (env / ".config/systemd/user").glob("*"):
+            path.chmod(0o644)
+        if source is unreadable_folder:
+            (env / ".config/systemd/user").chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_system_jobs_are_read_where_allowed_and_tolerated_where_not(
+    env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crontab, private = tmp_path / "crontab", tmp_path / "private.plist"
+    monkeypatch.setattr(dg, "SYSTEM_JOB_SOURCES", (crontab, private, tmp_path / "absent"))
+    crontab.write_text(f"0 * * * * root {env}/github/proj/run.sh\n")
+    private.write_text("secret")
+    private.chmod(0)
+    failures: list[str] = []
+    assert dg.named_by_schedule(env / "github/proj/.venv", dg.scheduled_commands(failures))
+    assert failures == []
 
 
 # ------------------------------------------------------------ worktrees
@@ -210,12 +331,6 @@ def test_dependencies_of_a_kept_worktree_go_once_its_agent_is_gone(
 
 
 # ------------------------------------------------------------ failures, locks, logs
-
-
-def fake_tool(folder: Path, name: str, script: str) -> None:
-    folder.mkdir(exist_ok=True)
-    (folder / name).write_text(f"#!/bin/sh\n{script}\n")
-    (folder / name).chmod(0o755)
 
 
 def test_cache_tools_run_in_home_and_failures_fail_the_run(
@@ -340,7 +455,40 @@ def test_project_of_a_scheduled_job_keeps_its_install(env: Path, job: str, kept:
     unit.parent.mkdir(parents=True)
     unit.write_text(job.format(p=project))
     for art in (project / ".venv", project / "sub/node_modules"):
-        assert dg.named_by_schedule(art, dg.scheduled_commands()) is kept
+        assert dg.named_by_schedule(art, dg.scheduled_commands([])) is kept
+
+
+@pytest.mark.parametrize(
+    ("name", "job"),
+    [
+        ("My App", "0 * * * * cd ~/github/My\\ App && .venv/bin/python x.py"),
+        ("My App", '0 * * * * "$HOME"/github/"My App"/run.sh'),
+        ("My App", "ExecStart=%h/github/My\\x20App/run.sh"),
+        ("Büro", "ExecStart=%h/github/B\\xc3\\xbcro/run.sh"),
+        ("50% off", 'ExecStart="%h/github/50%% off/run.sh"'),
+        ("It's", "0 * * * * ~/github/It\\'s/run.sh"),
+    ],
+)
+def test_escaped_spelling_of_a_path_in_a_job_is_recognised(env: Path, name: str, job: str) -> None:
+    unit = env / ".config/systemd/user/job.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(job)
+    scheduled = dg.scheduled_commands([])
+    assert dg.named_by_schedule(env / "github" / name / ".venv", scheduled)
+    assert not dg.named_by_schedule(env / f"github/{name}-other/.venv", scheduled)
+
+
+@pytest.mark.parametrize("name", ['say "hi"', "back\\slash"])
+@pytest.mark.parametrize("shell", [False, True])
+def test_path_with_quotes_or_backslashes_in_a_plist_is_recognised(
+    env: Path, name: str, shell: bool
+) -> None:
+    script = str(env / "github" / name / "run.sh")
+    agents = env / "Library/LaunchAgents"
+    agents.mkdir(parents=True)
+    command = ["/bin/sh", "-c", re.sub(r"([^\w/.-])", r"\\\1", script)] if shell else [script]
+    (agents / "job.plist").write_bytes(plistlib.dumps({"ProgramArguments": command}))
+    assert dg.named_by_schedule(env / "github" / name / ".venv", dg.scheduled_commands([]))
 
 
 def test_a_job_naming_the_main_checkout_does_not_pin_its_worktrees(env: Path) -> None:
@@ -357,10 +505,16 @@ def test_a_home_directory_under_git_does_not_pin_every_project(env: Path) -> Non
     assert not dg.named_by_schedule(project / ".venv", f"{env}/bin/backup.sh")
 
 
-def test_venv_of_a_running_program_is_kept(env: Path) -> None:
+@pytest.mark.parametrize("name", ["service", "Büro"])
+def test_venv_of_a_running_program_is_kept(
+    env: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
     """.venv/bin/python links to an interpreter elsewhere, so nothing under .venv
-    need be open and the working directory can be anywhere."""
-    project = env / "github/service"
+    need be open and the working directory can be anywhere. launchd sets no locale,
+    and ps then garbles `Büro`."""
+    for var in ("LANG", "LC_ALL", "LC_CTYPE"):
+        monkeypatch.delenv(var, raising=False)
+    project = env / "github" / name
     (project / ".venv/bin").mkdir(parents=True)
     (project / "pyproject.toml").write_text("")
     python = project / ".venv/bin/python"
@@ -380,6 +534,73 @@ def test_venv_of_a_running_program_is_kept(env: Path) -> None:
             proc.kill()
     dg.sweep_stale_artifacts(dry_run=False)
     assert not python.exists()
+
+
+def test_worktree_that_a_program_was_started_from_is_kept(env: Path) -> None:
+    repo = ignoring_repo(env, ".venv")
+    (repo / "pyproject.toml").write_text("")
+    git("add", ".", cwd=repo)
+    git("commit", "-qm", "python", cwd=repo)
+    wt = add_worktree(repo, "w")
+    python = wt / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    backdate_worktree(wt)
+    with subprocess.Popen(
+        [str(python), "-c", "print('up', flush=True); import time; time.sleep(60)"],
+        cwd="/",
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None and proc.stdout.readline() == "up\n"
+            assert dg.sweep_agent_worktrees(dry_run=False).removed == 0
+            assert python.exists()
+        finally:
+            proc.kill()
+    assert dg.sweep_agent_worktrees(dry_run=False).removed == 1
+
+
+def test_only_the_worktree_that_a_scheduled_job_names_is_kept(
+    env: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github/r")
+    named, other = add_worktree(repo, "named"), add_worktree(repo, "other")
+    for wt in (named, other):
+        backdate_worktree(wt)
+    jobs = tmp_path / "jobs"
+    jobs.write_text(f"0 * * * * {repo}/run.sh\n5 * * * * {named}/.venv/bin/python x.py\n")
+    fake_tool(tmp_path / "cron", "crontab", f'cat "{jobs}"')
+
+    assert dg.main(["worktrees"]) == 0
+    rows = [line.split("\t") for line in capsys.readouterr().out.splitlines()]
+    assert {r[1]: r[3] for r in rows if r[0] == "r"} == {"named": "in-use", "other": "removable"}
+    dg.sweep_agent_worktrees(dry_run=False)
+    assert named.exists() and not other.exists()
+
+
+@pytest.mark.parametrize("kind", ["submodule", "deinitialised", "embedded"])
+def test_worktree_git_will_not_remove_is_not_called_removable(env: Path, kind: str) -> None:
+    """Git refuses these every night, which must not fail every run."""
+    repo, library = make_repo(env / "github/r"), make_repo(env / "lib")
+    wt = add_worktree(repo, "w")
+    if kind == "embedded":
+        git("clone", "-q", str(library), "sub", cwd=wt)
+        git("-c", "advice.addEmbeddedRepo=false", "add", "sub", cwd=wt)
+    else:
+        allow = ("-c", "protocol.file.allow=always")
+        git(*allow, "submodule", "add", "-q", str(library), "sub", cwd=wt)
+    git("commit", "-qm", "sub", cwd=wt)
+    if kind == "deinitialised":
+        git("submodule", "deinit", "-q", "-f", "sub", cwd=wt)
+    backdate_worktree(wt)
+    with pytest.raises(subprocess.CalledProcessError):
+        git("worktree", "remove", str(wt), cwd=repo)
+
+    res = dg.sweep_agent_worktrees(dry_run=False)
+
+    assert (res.removed, res.failures) == (0, [])
+    assert any("submodules" in n for n in res.notes)
 
 
 def test_submodule_of_a_locked_worktree_keeps_its_install(env: Path) -> None:
@@ -413,7 +634,8 @@ def test_commit_named_only_by_a_private_ref_blocks_removal(env: Path, ref: str) 
     assert dg.worktree_blockers(wt, repo) == []
 
 
-def test_unfinished_rebase_blocks_removal(env: Path) -> None:
+def test_unfinished_rebase_blocks_removal(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GIT_SEQUENCE_EDITOR", raising=False)  # it beats sequence.editor
     repo = make_repo(env / "github/r")
     wt = add_worktree(repo, "w")
     git("commit", "-q", "--allow-empty", "-m", "a", cwd=wt)

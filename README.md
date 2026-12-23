@@ -59,7 +59,7 @@ diskguard report [--category ai|dev-cache|vm|user]   # where the space is, and h
 diskguard worktrees [--sizes]      # every AI-agent worktree, and what keeps it from being removed
 diskguard models [--idle-days N]   # local model weights by size and last use
 diskguard candidates               # repos idle >= 90 days, downloads unused >= 60 days
-diskguard archives [TEXT] [--verify]   # what is archived; --verify checks every MD5 on the remote
+diskguard archives [--verify]      # what is archived; --verify checks every MD5 on the remote
 diskguard history [--days N]       # what sweeps reclaimed, and how often each failed
 diskguard doctor                   # is diskguard itself healthy? exits 1 if not
 diskguard config                   # effective configuration
@@ -102,18 +102,23 @@ When in doubt, diskguard keeps the data and says why.
 
 - **Agent worktrees** are removed only when all of these hold:
   - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so hand-made worktrees are never touched;
-  - it is unlocked, and not the working directory of any process;
+  - it is unlocked, no process works in it, has a file in it open or was started from it, and no launchd job, systemd unit or cron table names it;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
   - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
-  - HEAD is on a branch or contained in a branch, tag or remote ref, and no rebase, merge or bisect is unfinished, so commits are never orphaned.
+  - HEAD is on a branch or contained in a branch, tag or remote ref, and no rebase, merge or bisect is unfinished, so commits are never orphaned;
+  - it has no checked-out submodule, because git refuses to remove such a worktree.
 
   The branch is kept; recreate the checkout with `git worktree add <path> <branch>`.
 - **treehouse** pools are delegated to `treehouse prune`, which removes only merged, clean, idle, unleased worktrees.
 - **Artifacts** (`.venv`, `node_modules`, `target`, `.next`, caches, ...) are removed only with evidence they can be rebuilt (a lockfile or manifest beside them), after 21 idle days, outside any process's working directory.
   One that a process has open or was started from is always kept, and so is every one in a project that a launchd job, systemd unit or crontab line names.
+  If your crontab, or a job file in your own `~/Library/LaunchAgents` or systemd user folders, cannot be read or parsed, every dependency install and every agent worktree is kept and the sweep fails, naming the file.
+  Only `crontab -l` answering "no crontab for" you counts as an empty table.
+  Caches such as `__pycache__` still go, and job files of the system that you may not read are ignored.
   Dependency dirs in a git-tracked part of a repo are also kept while that repo has recent git activity.
   In an unlocked, unused agent worktree they go after 3 idle days instead, even when the worktree itself must stay.
 - **Partial downloads** are only the files Hugging Face (`*.incomplete`) and Ollama (`*-partial*`) never load, once idle for 3 days and not open.
+  The files of one Ollama download are judged together, because its finished parts look idle while the rest still arrives.
 - **Docker** is the one exception to the rule above: images that no container uses and that were created more than `docker_image_until` ago are pruned, including images you built and never pushed.
   Raise `docker_image_until`, or leave `caches` out of `sweeps`, if you keep such images.
 - **Chrome clones** are removed only when older than 10 minutes and not held open by any process.
@@ -126,7 +131,7 @@ When in doubt, diskguard keeps the data and says why.
   - `restore` extracts beside the target and renames it into place only after the MD5 matches, so a failed restore leaves nothing behind.
   - Uploads that fail only in rclone (rate limits, dropped connections) are retried with backoff.
 - **In-use checks** read every process you can see (`lsof` on macOS, `/proc` on Linux). If that fails, the sweep fails; it never assumes that nothing is in use.
-  In a container or WSL, outside processes are invisible, so sweeps refuse to run there unless you set `allow_container = true`.
+  In a container or WSL, outside processes are invisible, so every sweep, dry runs included, refuses to run there unless you set `allow_container = true`.
   Processes of other users are invisible to an unprivileged user, so do not point `scan_roots` at folders that other accounts work in.
 - **Failures are loud.** A step that fails makes the run exit 1, shows in `diskguard status`, and when it repeats, sends a desktop notification and turns `diskguard doctor` unhealthy.
   `doctor` also notices jobs that stopped running, one sweep at a time.
@@ -185,7 +190,7 @@ Without systemd, `diskguard install` prints a crontab line to use instead.
 ## Configuration
 
 Optional TOML at `~/.config/diskguard/config.toml` (or `$DISKGUARD_CONFIG`); `diskguard config --init` writes a commented template.
-Unknown keys and wrong types are errors, never silently ignored.
+Unknown keys, wrong types and relative paths are errors, never silently ignored, and so is a `$DISKGUARD_CONFIG` that names a missing file.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -197,7 +202,6 @@ Unknown keys and wrong types are errors, never silently ignored.
 | `scan_roots` | existing of `~/github`, `~/code`, `~/src`, `~/projects`, `~/dev`, `~/Developer`, `~/repos` | where repos live (two levels deep) |
 | `agent_worktree_markers` | see Safety model | path fragments that identify agent worktrees |
 | `worktree_idle_days`, `artifact_idle_days`, `derived_data_idle_days` | 3, 21, 21 | idle thresholds |
-| `uv_cache_cap_gib` | 30 | above it, also drop wheels that can be downloaded again |
 | `npm_cache_cap_gib`, `pip_cache_cap_gib`, `go_cache_cap_gib` | 8, 5, 5 | clear these caches above the cap |
 | `docker_build_cache_until`, `docker_image_until` | `168h`, `336h` | Docker prune age filters |
 | `sweeps` | all | which sweeps a bare `diskguard sweep` runs |

@@ -19,6 +19,12 @@ def age(path: Path, ts: float = OLD) -> None:
         os.utime(p, (ts, ts), follow_symlinks=False)
 
 
+def fake_tool(folder: Path, name: str, script: str) -> None:
+    folder.mkdir(exist_ok=True)
+    (folder / name).write_text(f"#!/bin/sh\n{script}\n")
+    (folder / name).chmod(0o755)
+
+
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A throwaway home with its own config, state, logs and local "remote"."""
@@ -44,9 +50,11 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(dg, "UPLOAD_BACKOFF_S", 0.0)
     monkeypatch.setattr(dg, "MIRROR_BACKOFF_S", 0.0)
     monkeypatch.setattr(dg, "LAUNCH_AGENTS", home / "Library/LaunchAgents")
-    monkeypatch.setattr(dg, "SYSTEM_JOB_FOLDERS", ())
+    monkeypatch.setattr(dg, "SYSTEM_JOB_SOURCES", ())
     monkeypatch.setattr(dg, "check_scheduled_program", lambda: "")
     monkeypatch.setattr(dg, "SYSTEMD_UNITS", home / ".config/systemd/user")
+    fake_tool(tmp_path / "cron", "crontab", "echo 'no crontab for t' >&2; exit 1")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'cron'}{os.pathsep}{os.environ['PATH']}")
     for var in ("HF_HOME", "HF_HUB_CACHE", "OLLAMA_MODELS"):
         monkeypatch.delenv(var, raising=False)
     return home

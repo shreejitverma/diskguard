@@ -31,8 +31,9 @@ These only read. Add `--json` to any of them for one JSON document with sizes in
 
 ## Do not work around a verdict
 
-A worktree that is not `removable` holds something: uncommitted files, ignored data, a detached commit, or a running process.
+A worktree that is not `removable` holds something: uncommitted files, ignored data, a detached commit, a submodule, or something a running process or a scheduled job uses.
 Never force it with `git worktree remove --force` or `rm -rf`.
+If a scheduled job cannot be read, nothing is removable; show the user the file that the error names.
 If the blocker is generated output, suggest a `worktree_disposable` entry for the user's config and let them decide.
 
 ## When a build failed on disk space

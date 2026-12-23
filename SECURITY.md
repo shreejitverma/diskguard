@@ -16,7 +16,8 @@ Include the output of `diskguard doctor` and the smallest directory layout that 
 
 ## Design limits
 
-- diskguard runs as you, never as root, and cannot see files that processes of other users, or processes outside its container, hold open. In a container it refuses to sweep unless configured to.
+- diskguard runs as you, never as root, and cannot see files that processes of other users, or processes outside its container, hold open. In a container every sweep refuses to run unless configured to.
+- diskguard recognises a scheduled job's project by the path in the job itself. It does not follow scripts that the job starts.
 - Configuration is read only from your home directory or `$DISKGUARD_CONFIG`, never from a repository, so a cloned project cannot declare its own files disposable.
 - Archives are not encrypted by diskguard. rclone `crypt` remotes report no MD5, so diskguard cannot verify them and refuses to archive there; encrypt sensitive data before you archive it.
 

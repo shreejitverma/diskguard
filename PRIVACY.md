@@ -11,7 +11,7 @@ Other commands read only small local files needed to decide what is safe to clea
 
 - its own config, history and manifest;
 - git metadata and `.git` worktree pointer files (directly and through `git`);
-- launchd jobs, systemd units and cron tables, to keep the files of projects that a scheduled job uses;
+- launchd jobs, systemd units and cron tables, your own and the system's, to keep the worktrees and the files of projects that a scheduled job uses;
 - the list of running processes with their command lines, working directories and open file names, never the contents;
 - Ollama's model manifests, for `diskguard models`;
 - `~/.claude/settings.json`, for a cleanup hint in `diskguard report`.

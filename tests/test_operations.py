@@ -253,6 +253,30 @@ def test_partial_download_sweep_takes_only_abandoned_partials(
     assert all(p.exists() for p in (whole, fresh, held, layer))
 
 
+@pytest.mark.parametrize("sign_of_life", ["fresh", "open", None])
+def test_ollama_download_is_kept_or_removed_as_a_whole(
+    env: Path, monkeypatch: pytest.MonkeyPatch, sign_of_life: str | None
+) -> None:
+    """A part that finished early is never written again while the rest downloads."""
+    blobs = env / ".ollama/models/blobs"
+    blobs.mkdir(parents=True)
+    parts = [blobs / f"sha256-aa-partial{suffix}" for suffix in ("", "-0", "-1")]
+    other = blobs / "sha256-bb-partial-0"
+    for path in (*parts, other):
+        path.write_text("x")
+        os.utime(path, (OLD, OLD))
+    if sign_of_life == "fresh":
+        os.utime(parts[0])
+    held = (str(parts[0].resolve()),) if sign_of_life == "open" else ()
+    monkeypatch.setattr(dg, "open_files", lambda max_age=5.0: held)
+
+    res = dg.sweep_partial_downloads(dry_run=False)
+
+    assert [p.exists() for p in parts] == [sign_of_life is not None] * 3
+    assert not other.exists()
+    assert res.failures == []
+
+
 # ------------------------------------------------------------ archives
 
 
@@ -324,27 +348,15 @@ def test_archives_verify_finds_missing_and_altered_objects(
     assert "could not verify" in capsys.readouterr().err
 
 
-def test_archives_filter_and_limit(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_archives_lists_every_record(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
     dg.CFG.state_dir.mkdir()
     with dg.CFG.manifest.open("w") as fh:
-        for i in range(5):
-            rec = dg.ArchiveRecord(f"/h/Proj{i}", f"r:{i}", "m", 1, 2, f"2026010{i}", "h", [])
+        for i in range(60):
+            rec = dg.ArchiveRecord(f"/h/Proj{i}", f"r:{i}", "m", 1, 2, f"202601{i:02}", "h", [])
             fh.write(json.dumps(dg.dataclasses.asdict(rec)) + "\n")
-    dg.main(["archives", "--limit", "2"])
-    out = capsys.readouterr().out
-    assert "newest 2 of 5" in out and "Proj4" in out and "Proj2" not in out
-    assert len(run_json(capsys, "archives", "proj3")["archives"]) == 1
-
-
-def test_uv_cache_drops_downloadable_wheels_only_above_its_cap(
-    env: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(dg, "have", lambda tool: tool == "uv")
-    monkeypatch.setattr(dg, "tool_output_path", lambda cmd: env if cmd[0] == "uv" else None)
-    (env / "wheel").write_bytes(os.urandom(2 * 1024 * 1024))
-    assert dg.sweep_caches(dry_run=True).notes == ["would run: uv cache prune"]
-    monkeypatch.setattr(dg, "CFG", dg.dataclasses.replace(dg.CFG, uv_cache_cap_gib=1 / 1024))
-    assert dg.sweep_caches(dry_run=True).notes == ["would run: uv cache prune --ci"]
+    assert dg.main(["archives"]) == 0
+    listed = [x.split("\t")[0] for x in capsys.readouterr().out.splitlines() if x[0] == "/"]
+    assert listed == [f"/h/Proj{i}" for i in range(60)]
 
 
 def test_history_timestamps_carry_a_zone(env: Path) -> None:

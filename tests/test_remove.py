@@ -244,6 +244,30 @@ def test_remove_accepts_a_path_through_a_link(
     assert not done.exists()
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_remove_tells_which_folders_are_missing(
+    env: Path, tmp_path: Path, dry_run: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Deleted by hand or on a disk that is not mounted: nothing was checked, so it is
+    neither removed nor finished, and git keeps its record."""
+    repo = make_repo(env / "github/r")
+    done, gone = beside(repo, "done"), beside(repo, "gone")
+    gone.rename(tmp_path / "elsewhere")
+    flags = ["--dry-run"] if dry_run else []
+
+    doc = run_json(capsys, "remove", *flags, str(gone), code=1)
+    assert doc["removed"] == doc["kept"] == doc["errors"] == []
+    (note,) = doc["notes"]
+    assert str(gone) in note and "missing" in note
+
+    assert dg.main(["remove", *flags, str(gone.parent)]) == 0  # not named itself
+    captured = capsys.readouterr()
+    assert "remove" in captured.out and " 1 of 2 worktrees" in captured.out
+    assert str(gone) in captured.err and str(done) not in captured.err
+    assert done.exists() == dry_run
+    assert str(gone) in git("worktree", "list", cwd=repo)
+
+
 def test_remove_waits_for_no_sweep(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
     done = beside(make_repo(env / "github/r"), "done")
     with dg.sweep_lock("worktrees") as acquired:

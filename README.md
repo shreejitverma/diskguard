@@ -244,7 +244,7 @@ A worktree without commits of its own counts as merged.
 - `--discard RULE` treats an ignored path as [generated](#project-output-in-worktrees) for this run, and can be repeated.
 
 Worktrees in the treehouse and no-mistakes pools are left to those tools.
-The exit code is 1 if a worktree that you named itself was kept, and 0 if only others in a folder were.
+The exit code is 1 if a worktree that you named itself was kept or its folder is missing, and 0 if only others in a folder were.
 
 ### Worktrees in other folders
 

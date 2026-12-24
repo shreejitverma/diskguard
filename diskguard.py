@@ -1612,6 +1612,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
         return 1 if res.failures else 2
     done: list[WorktreeState] = []
     kept: list[tuple[WorktreeState, str]] = []
+    missing: list[Path] = []
     before = free_bytes()
     with contextlib.nullcontext(True) if args.dry_run else sweep_lock("worktrees") as acquired:
         if not acquired:
@@ -1638,6 +1639,13 @@ def cmd_remove(args: argparse.Namespace) -> int:
             # What is gone by now must still be told and recorded.
             seen_all = f"{len(done) + len(kept)} of {len(chosen)}"
             res.fail(f"stopped after {seen_all} worktrees: {exc}")
+        else:
+            inspected = {st.tree.path for st in [*done, *(st for st, _ in kept)]}
+            missing = [wt.path for _, wt in chosen if wt.path not in inspected]
+            res.notes += [
+                f"{path} was not checked: git has it on record, but its folder is missing"
+                for path in missing
+            ]
     after = free_bytes()
     sizes = measure(res.targets) if args.dry_run else {}
     if not args.dry_run:
@@ -1645,7 +1653,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
         record_history(["remove"], [res], before, after)
     # A worktree that was named itself and stays is not what was asked for.
     named = {_resolve(t) for t in targets}
-    refused = any(_resolve(st.tree.path) in named for st, _ in kept)
+    refused = any(_resolve(p) in named for p in [*(st.tree.path for st, _ in kept), *missing])
     code = 1 if res.failures or refused else 0
     held = ignored_blockers(st for st, _ in kept)
     if args.json:
@@ -1664,7 +1672,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
     res.print_problems()
     verb = "would remove" if args.dry_run else "removed"
     size = f" ({fmt(sum(b or 0 for b in sizes.values()))} apparent)" if sizes else ""
-    print(f"{verb} {len(done)} of {len(done) + len(kept)} worktrees{size}; every branch is kept")
+    print(f"{verb} {len(done)} of {len(chosen)} worktrees{size}; every branch is kept")
     rows = [(st, verb, "") for st in done if args.dry_run]  # a real run has just listed them
     rows += [(st, f"kept: {reason}", st.detail) for st, reason in kept]
     if rows:

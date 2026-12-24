@@ -1329,14 +1329,17 @@ def measure(paths: list[Path], timeout: float = 30) -> dict[Path, int | None]:
 
 # Names of what is hand-made, secret or the state of a tool, however many worktrees have it.
 NEVER_SUGGESTED = (
-    *(".env*", ".dev.vars*", ".npmrc", ".pypirc", ".netrc", ".pgpass", ".htpasswd"),
+    *(".env*", "*.env", "*.env.*", ".dev.vars*"),
+    *(".npmrc", ".pypirc", ".netrc", ".pgpass", ".htpasswd"),
     *(".ssh", ".aws", ".gnupg", "id_rsa*", "id_ed25519*", "*.pem", "*.key", "*.p12", "*.pfx"),
-    *("*.jks", "*.keystore", "*.kdbx"),
+    *("*.p8", "*.jks", "*.keystore", "*.kdbx", "service*account*.json"),
     *("*.db", "*.db-*", "*.sqlite*", "*.tfstate*", ".terraform", ".wrangler", ".vercel"),
     *(".git", ".claude", ".codex", ".cursor", ".gemini", ".worktrees", "*.local", "*.local.*"),
 )
-# As a word of its own: a page can be about a secretariat.
-SECRET_WORD = re.compile(r"(?:^|[._-])(?:secret|credential|token)s?(?:[._]|$)")
+# As a word of its own: a page can be about a secretariat, or a secret-garland.
+SECRET_WORD = re.compile(
+    r"(?:^|[._-])(?:(?:secret|credential|token)s?(?:[._]|$)|(?:secrets|credentials?|tokens)-)"
+)
 SHARED_BY = 3  # a path that so many worktrees of one repo have is likely build output
 
 

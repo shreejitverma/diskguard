@@ -477,7 +477,8 @@ def test_no_rule_is_suggested_for_secrets_or_state(
 
 
 @pytest.mark.parametrize(
-    "precious", [".env", ".claude/x", "app.db-wal", "x/terraform.tfstate", "nested/.git/HEAD"]
+    "precious",
+    [".env", "prod.env", ".claude/x", "app.db-wal", "x/terraform.tfstate", "nested/.git/HEAD"],
 )
 def test_a_folder_with_something_precious_in_one_worktree_is_no_rule(
     env: Path, precious: str, capsys: pytest.CaptureFixture[str]
@@ -538,6 +539,9 @@ def test_rules_are_not_available_as_json(env: Path, capsys: pytest.CaptureFixtur
 def test_precious_names_are_told_from_pages_about_secrets() -> None:
     kept = (".env", ".env.local", "secrets", "secrets.yaml", "client_secret_1.json", "api.token")
     kept += ("credentials.json", ".credentials", "GITHUB_TOKEN", "app-secrets.json", "Server.KEY")
+    kept += ("prod.env", "local.env", "prod.env.bak", "credentials-prod.json", "secrets-prod.yml")
+    kept += ("credential-prod.json", "tokens-prod.json", "AuthKey_1.p8")
+    kept += ("service-account.json", "service_account-prod.json", "serviceAccountKey.json")
     page = ("2010-secret-garland.md", "president-secretariat-photo", "tokenizer", "environment")
     assert [n for n in (*kept, *page) if dg._is_precious(n)] == list(kept)
 

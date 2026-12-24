@@ -4,7 +4,7 @@
 Look (read-only):
   status      Free space, schedule and archive summary (default).
   report      Where the space is: AI workspace, dev caches, VMs, user data.
-  worktrees   AI-agent git worktrees and whether each is safe to remove; where others are.
+  worktrees   Git worktrees: which are merged, which are safe to remove, and why not.
   models      Local model weights by store, size and last use.
   candidates  Cold repos and downloads worth archiving.
   history     What scheduled and manual sweeps reclaimed.
@@ -12,13 +12,14 @@ Look (read-only):
 
 Act:
   sweep       Reclaim space that is provably regenerable or redundant.
+  remove      Remove the merged, clean, idle git worktrees under a path; keeps branches.
   archive     Move cold data to Google Drive (or any MD5-capable rclone remote);
               the local copy goes only after the remote's MD5 matches.
   restore     Bring an archive back, MD5-verified before it appears.
   install     Schedule sweeps.
 
-Read-only commands except `config`, and `sweep`, take --json for a stable
-machine-readable form.
+Read-only commands except `config`, and `sweep` and `remove`, take --json for a
+stable machine-readable form.
 """
 
 from __future__ import annotations
@@ -48,10 +49,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
@@ -553,6 +555,7 @@ def process_cwds() -> set[Path]:
 
 
 _OPEN_FILES: tuple[float, tuple[str, ...]] | None = None
+_OPEN_FILES_LOCK = threading.Lock()  # threads that ask together share one pass
 
 
 def open_files(max_age: float = 5.0) -> tuple[str, ...]:
@@ -562,21 +565,22 @@ def open_files(max_age: float = 5.0) -> tuple[str, ...]:
     than returning nothing, because an empty result disables in-use checks.
     -nP skips reverse DNS and port names, which can stall for every open socket."""
     global _OPEN_FILES
-    now = time.monotonic()
-    if _OPEN_FILES is not None and max_age > 0 and now - _OPEN_FILES[0] <= max_age:
-        return _OPEN_FILES[1]
-    if IS_MACOS:
-        r = _process_table(["lsof", "-nP", "-Fn", "-w"], timeout=300)
-        paths = _lsof_names(r.stdout)
-        if r.returncode not in (0, 1) or not paths:
-            raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
-    else:
-        require_visible_processes()
-        paths = tuple(_proc_open_files())
-        if not paths:  # at minimum our own interpreter is mapped
-            raise RuntimeError(f"{PROC} lists no open files")
-    _OPEN_FILES = (now, paths)
-    return paths
+    with _OPEN_FILES_LOCK:
+        now = time.monotonic()
+        if _OPEN_FILES is not None and max_age > 0 and now - _OPEN_FILES[0] <= max_age:
+            return _OPEN_FILES[1]
+        if IS_MACOS:
+            r = _process_table(["lsof", "-nP", "-Fn", "-w"], timeout=300)
+            paths = _lsof_names(r.stdout)
+            if r.returncode not in (0, 1) or not paths:
+                raise RuntimeError(f"lsof failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
+        else:
+            require_visible_processes()
+            paths = tuple(_proc_open_files())
+            if not paths:  # at minimum our own interpreter is mapped
+                raise RuntimeError(f"{PROC} lists no open files")
+        _OPEN_FILES = (now, paths)
+        return paths
 
 
 def open_paths_under(root: Path, max_age: float = 5.0) -> set[Path]:
@@ -788,10 +792,10 @@ def _is_disposable_dir(path: Path) -> bool:
     )
 
 
-def _declared_disposable(entry: str, repo: Path) -> bool:
-    """True if a worktree_disposable rule covers this ignored entry."""
+def _declared_disposable(entry: str, repo: Path, rules: Iterable[str]) -> bool:
+    """True if one of these worktree_disposable rules covers this ignored entry."""
     parts = entry.split("/")
-    for rule in CFG.worktree_disposable:
+    for rule in rules:
         rule_repo, globs = _parse_disposable_rule(rule)
         if (
             (rule_repo is None or _resolve(rule_repo) == _resolve(repo))
@@ -807,7 +811,7 @@ def _is_disposable_ignored(root: Path, entry: str, repo: Path) -> bool:
     nothing: it is, or lies inside, regenerable output, or the user declared it so.
     Tools such as ruff put a .gitignore inside their cache, which makes git list
     the cache's contents one by one instead of the directory."""
-    if _declared_disposable(entry, repo):
+    if _declared_disposable(entry, repo, CFG.worktree_disposable):
         return True
     path = root / entry
     ancestors = [root.joinpath(*Path(entry).parts[: i + 1]) for i in range(len(Path(entry).parts))]
@@ -841,6 +845,7 @@ def _status_entries(porcelain_z: str) -> Iterator[tuple[str, str]]:
 
 
 GIT_STATUS_FAILED = "git status failed"
+IGNORED_DATA = "ignored data: "
 # State of an unfinished operation, which can hold commits that no ref names.
 GIT_OPERATIONS = (
     ("rebase-merge", "rebase"),
@@ -881,7 +886,7 @@ def worktree_blockers(path: Path, repo: Path) -> list[str]:
         if code != "!!":
             blockers.append(f"uncommitted: {entry}")
         elif not _is_disposable_ignored(path, entry, repo):
-            blockers.append(f"ignored data: {entry}")
+            blockers.append(f"{IGNORED_DATA}{entry}")
     gitdir = _gitfile_gitdir(path / ".git")
     if gitdir is not None:
         blockers += [f"{what} in progress" for f, what in GIT_OPERATIONS if (gitdir / f).exists()]
@@ -952,6 +957,7 @@ class WorktreeState:
     verdict: str  # removable | in-use | locked | recent | unsafe
     idle_days: float
     blockers: tuple[str, ...] = ()
+    merged_into: str | None = None  # None: not merged, not known, or not asked
 
     @property
     def detail(self) -> str:
@@ -960,7 +966,13 @@ class WorktreeState:
 
 
 def classify_worktree(
-    repo: Path, wt: Worktree, cwds: set[Path], scheduled: str, jobs_known: bool, now: float
+    repo: Path,
+    wt: Worktree,
+    cwds: set[Path],
+    scheduled: str,
+    jobs_known: bool,
+    now: float,
+    idle_days: float,
 ) -> WorktreeState:
     """scheduled is the text of all scheduled commands; without jobs_known some are
     missing from it, so nothing is removable."""
@@ -969,7 +981,7 @@ def classify_worktree(
         return WorktreeState(repo, wt, "locked", idle)
     if used_by({wt.path}, cwds, scheduled):
         return WorktreeState(repo, wt, "in-use", idle)
-    if idle < CFG.worktree_idle_days:
+    if idle < idle_days:
         return WorktreeState(repo, wt, "recent", idle)
     blockers = worktree_blockers(wt.path, repo)
     if not jobs_known:
@@ -1009,25 +1021,133 @@ def _is_present(path: Path) -> bool:
         return False
 
 
-def agent_worktrees(
-    res: Result, now: float, linked: Iterable[tuple[Path, Worktree]]
-) -> Iterator[WorktreeState]:
-    """Every agent worktree among linked with its verdict. Scheduled jobs that cannot
-    be read go to res."""
+def worktree_inspector(
+    res: Result, now: float, idle_days: float
+) -> Callable[[Path, Worktree], WorktreeState | None]:
+    """A function that gives the verdict on one worktree, or None if it is gone.
+    Scheduled jobs that cannot be read go to res."""
     cwds = process_cwds()
     unread_jobs: list[str] = []
     scheduled = scheduled_commands(unread_jobs)
     res.failures += unread_jobs
-    for repo, wt in linked:
-        if not is_agent_worktree(wt.path):
-            continue
+
+    def inspect(repo: Path, wt: Worktree) -> WorktreeState | None:
         try:
-            if _is_present(wt.path):
-                yield classify_worktree(repo, wt, cwds, scheduled, not unread_jobs, now)
+            if not _is_present(wt.path):
+                return None
+            return classify_worktree(repo, wt, cwds, scheduled, not unread_jobs, now, idle_days)
         except FileNotFoundError:
-            continue
+            return None
         except (OSError, subprocess.TimeoutExpired) as exc:
-            yield WorktreeState(repo, wt, "unsafe", 0.0, (f"cannot inspect: {exc}",))
+            return WorktreeState(repo, wt, "unsafe", 0.0, (f"cannot inspect: {exc}",))
+
+    return inspect
+
+
+def agent_worktrees(
+    res: Result, now: float, linked: Iterable[tuple[Path, Worktree]]
+) -> Iterator[WorktreeState]:
+    """Every agent worktree among linked with its verdict, each formed when it is asked
+    for, so that a sweep acts on what holds at that moment."""
+    inspect = worktree_inspector(res, now, CFG.worktree_idle_days)
+    for repo, wt in linked:
+        if is_agent_worktree(wt.path) and (st := inspect(repo, wt)):
+            yield st
+
+
+def base_branches(repo: Path) -> tuple[str, ...]:
+    """The refs that finished work of repo ends up in: the default branch of origin, and
+    main or master, there and here."""
+    git = ["git", "-C", str(repo)]
+    default = run([*git, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], check=False)
+    names = [default.stdout.strip()] if default.returncode == 0 else []
+    names += [f"refs/{at}/{b}" for at in ("remotes/origin", "heads") for b in ("main", "master")]
+    listed = run([*git, "for-each-ref", "--format=%(refname)", *names], check=False).stdout
+    return tuple(dict.fromkeys(n for n in names if n in listed.splitlines()))
+
+
+def merged_into(wt: Worktree, bases: Iterable[str]) -> str | None:
+    """The base branch that already has all the committed work of wt, as of the last
+    fetch, or None if there is none or it cannot be told. A worktree without commits of
+    its own counts as merged. This says that the work is finished, not that removal is
+    safe: worktree_blockers decides that."""
+    others = [b for b in bases if b != f"refs/heads/{wt.branch}"]
+    git = ["git", "-C", str(wt.path)]
+    try:
+        for base in others:
+            r = run([*git, "merge-base", "--is-ancestor", "HEAD", base], check=False, timeout=60)
+            if r.returncode == 0:
+                return base.removeprefix("refs/remotes/").removeprefix("refs/heads/")
+        for base in others:
+            if _landed_as_patches(git, base):
+                return base.removeprefix("refs/remotes/").removeprefix("refs/heads/")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None
+
+
+def _landed_as_patches(git: list[str], base: str) -> bool:
+    """Whether base has the changes of HEAD under other commit ids: squashed into one
+    commit, or rebased one by one. The squashed commit to compare with is written to a
+    temporary object store, so the repository is left as it is."""
+    fork = run([*git, "merge-base", base, "HEAD"], check=False, timeout=60).stdout.strip()
+    objects = run(
+        [*git, "rev-parse", "--path-format=absolute", "--git-path", "objects"], check=False
+    ).stdout.removesuffix("\n")
+    if not fork or not objects or os.pathsep in objects:
+        return False
+    with tempfile.TemporaryDirectory(prefix="diskguard-") as scratch:
+        env = {
+            "GIT_OBJECT_DIRECTORY": scratch,
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+            "GIT_NO_LAZY_FETCH": "1",  # in a partial clone, git would download what is missing
+            **{f"GIT_{who}_NAME": "diskguard" for who in ("AUTHOR", "COMMITTER")},
+            **{f"GIT_{who}_EMAIL": "diskguard@localhost" for who in ("AUTHOR", "COMMITTER")},
+        }
+        squash = run(
+            [*git, "commit-tree", "HEAD^{tree}", "-p", fork, "-m", "squashed"], check=False, env=env
+        ).stdout.strip()
+        tips = [squash] if squash else []
+        # `git cherry` leaves merge commits out, and one may hold work of its own.
+        merges = run([*git, "rev-list", "--merges", "--count", f"{base}..HEAD"], check=False)
+        if merges.stdout.strip() == "0":
+            tips.append("HEAD")
+        for tip in tips:
+            r = run([*git, "cherry", base, tip], check=False, timeout=60, env=env)
+            lines = r.stdout.splitlines()
+            if r.returncode == 0 and lines and all(line.startswith("- ") for line in lines):
+                return True
+    return False
+
+
+def inspect_worktrees(
+    res: Result,
+    linked: Iterable[tuple[Path, Worktree]],
+    idle_days: float,
+    *,
+    workers: int = 1,
+) -> Iterator[WorktreeState]:
+    """The verdict on each worktree in linked that still exists, and whether its work is
+    merged. With one worker each is formed only when it is asked for."""
+    inspect = worktree_inspector(res, time.time(), idle_days)
+    bases = functools.lru_cache(maxsize=None)(base_branches)
+
+    def one(item: tuple[Path, Worktree]) -> WorktreeState | None:
+        repo, wt = item
+        st = inspect(repo, wt)
+        return st and dataclasses.replace(st, merged_into=merged_into(wt, bases(repo)))
+
+    if workers == 1:
+        yield from filter(None, map(one, linked))
+        return
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        yield from filter(None, pool.map(one, linked))
+
+
+def in_managed_pool(path: Path) -> bool:
+    """Whether a tool that keeps its own books of worktrees manages this one."""
+    pools = (HOME / ".treehouse", HOME / ".no-mistakes/worktrees")
+    return any(is_within(_resolve(path), _resolve(pool)) for pool in pools)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1043,18 +1163,16 @@ class WorktreeFolder:
         return {"bytes": sum(known) if known else None, "unsized": len(self.paths) - len(known)}
 
 
-def other_worktree_folders(
-    res: Result, linked: Iterable[tuple[Path, Worktree]]
+def worktree_folders(
+    res: Result, linked: Iterable[tuple[Path, Worktree]], *, agent: bool
 ) -> list[WorktreeFolder]:
-    """The worktrees among linked that no agent marker matches, by the folder that holds
-    them, largest group first. Pools that a tool manages itself are left out: `report`
-    lists each as one location. Worktrees that cannot be read go to res."""
-    pools = [_resolve(HOME / ".treehouse"), _resolve(HOME / ".no-mistakes/worktrees")]
+    """The worktrees among linked that an agent marker matches, or those that none does,
+    by the folder that holds them, largest group first. Pools that a tool manages itself
+    are left out: `report` lists each as one location. Worktrees that cannot be read go
+    to res."""
     groups: dict[tuple[Path, Path], list[Path]] = {}
     for repo, wt in linked:
-        if is_agent_worktree(wt.path):
-            continue
-        if any(is_within(_resolve(wt.path), pool) for pool in pools):
+        if is_agent_worktree(wt.path) != agent or in_managed_pool(wt.path):
             continue
         try:
             if _is_present(wt.path):
@@ -1085,6 +1203,15 @@ def marker_for(folder: Path, linked: Iterable[tuple[Path, Worktree]]) -> str | N
     return f"{folder}/"
 
 
+def git_remove_worktree(st: WorktreeState, res: Result) -> bool:
+    """Let git remove the worktree. Without --force it refuses one that has changed."""
+    r = run(["git", "-C", str(st.repo), "worktree", "remove", str(st.tree.path)], check=False)
+    if r.returncode != 0:
+        res.skipped += 1
+        res.fail(f"git refused {st.tree.path}: {r.stderr.strip()}")
+    return r.returncode == 0
+
+
 def sweep_agent_worktrees(dry_run: bool) -> Result:
     """Remove AI-agent worktrees that are unlocked, unused, idle and hold nothing
     that is not in git or regenerable. `git worktree remove` keeps the branch,
@@ -1100,12 +1227,7 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
                 res.notes.append(f"kept {st.tree.path}: {st.detail}")
             continue
         if not dry_run:
-            r = run(
-                ["git", "-C", str(st.repo), "worktree", "remove", str(st.tree.path)], check=False
-            )
-            if r.returncode != 0:
-                res.skipped += 1
-                res.fail(f"git refused {st.tree.path}: {r.stderr.strip()}")
+            if not git_remove_worktree(st, res):
                 continue
             touched.add(st.repo)
         res.take(st.tree.path)
@@ -1144,15 +1266,60 @@ def measure(paths: list[Path], timeout: float = 30) -> dict[Path, int | None]:
         return dict(zip(paths, pool.map(lambda p: du_bytes(p, timeout), paths), strict=True))
 
 
-def common_ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
-    """The ignored paths that hold back the most worktrees, as rules to declare them."""
-    counts = collections.Counter(
-        f"{tilde(st.repo)}:{b.removeprefix('ignored data: ')}"
-        for st in states
-        for b in st.blockers
-        if b.startswith("ignored data: ")
-    )
-    return counts.most_common(5)
+# Ignored files that are hand-made or hold state, however many worktrees have a copy.
+NEVER_SUGGESTED = (
+    *(".env*", ".dev.vars*", ".npmrc", ".netrc", ".wrangler"),
+    *("*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*"),
+    *("*secret*", "*credential*", "*token*", "*.db", "*.sqlite*"),
+)
+SHARED_BY = 3  # a path that so many worktrees of one repo have is likely build output
+
+
+def ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
+    """The ignored paths that hold worktrees back, as rules to declare them, with the
+    number of worktrees each holds back. Paths that may be secrets or state are left
+    out, and so are those that a rule would read as a pattern."""
+    counts: collections.Counter[str] = collections.Counter()
+    for st in states:
+        for blocker in st.blockers:
+            entry = blocker.removeprefix(IGNORED_DATA)
+            if entry == blocker or re.search(r"[*?\[:]", entry) or not entry.isprintable():
+                continue
+            parts = entry.lower().split("/")
+            if not any(fnmatch.fnmatchcase(p, g) for p in parts for g in NEVER_SUGGESTED):
+                counts[f"{tilde(st.repo)}:{entry}"] += 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def print_disposable_rules(held: list[tuple[str, int]]) -> None:
+    """A worktree_disposable setting for the config file. It keeps the rules in force,
+    and leaves out what too few worktrees share to look generated."""
+    shared = [(rule, n) for rule, n in held if n >= SHARED_BY]
+    print("# Keep only what a build can write again: removing a worktree deletes these files.")
+    print("worktree_disposable = [")
+    for rule in CFG.worktree_disposable:
+        print(f"  {json.dumps(rule, ensure_ascii=False)},")
+    for rule, n in shared:
+        print(f"  {json.dumps(rule, ensure_ascii=False)},  # in {n} worktrees")
+    print("]")
+    if rare := len(held) - len(shared):
+        print(
+            f"# {rare} more paths are in fewer than {SHARED_BY} worktrees of a repository and may "
+            "be hand-made; `diskguard worktrees --json` lists them under ignored_blockers."
+        )
+
+
+def _worktree_row(st: WorktreeState, sizes: dict[Path, int | None]) -> dict[str, Any]:
+    return {
+        "repo": st.repo,
+        "path": st.tree.path,
+        "branch": st.tree.branch,
+        "verdict": st.verdict,
+        "merged_into": st.merged_into,
+        "idle_days": round(st.idle_days, 2),
+        "blockers": st.blockers,
+        **({"bytes": sizes[st.tree.path]} if st.tree.path in sizes else {}),
+    }
 
 
 def cmd_worktrees(args: argparse.Namespace) -> int:
@@ -1160,18 +1327,24 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
     states: list[WorktreeState] = []
     linked: list[tuple[Path, Worktree]] = []
     others: list[WorktreeFolder] = []
+    inside: dict[Path, WorktreeState] = {}  # those in others, by path
     try:
         linked = list(linked_worktrees(res))
-        others = other_worktree_folders(res, linked)
+        others = worktree_folders(res, linked, agent=False)
+        elsewhere = {p for o in others for p in o.paths}
+        shown = [t for t in linked if is_agent_worktree(t[1].path) or t[1].path in elsewhere]
+        found = list(inspect_worktrees(res, shown, CFG.worktree_idle_days, workers=WALK_THREADS))
+        inside = {st.tree.path: st for st in found if st.tree.path in elsewhere}
         states = sorted(
-            agent_worktrees(res, time.time(), linked),
+            (st for st in found if st.tree.path not in elsewhere),
             key=lambda s: (s.verdict != "removable", -s.idle_days),
         )
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         res.fail(str(exc))
+    held = ignored_blockers([*states, *inside.values()])
     counts = collections.Counter(st.verdict for st in states)
-    shown = [st.tree.path for st in states] + [p for o in others for p in o.paths]
-    sizes = measure(shown) if args.sizes else {}
+    paths = [st.tree.path for st in states] + [p for o in others for p in o.paths]
+    sizes = measure(paths) if args.sizes else {}
     code = 1 if res.failures else 0
     if args.json:
         emit_json(
@@ -1179,37 +1352,29 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
             counts=counts,
             errors=res.failures,
             notes=res.notes,
-            worktrees=[
-                {
-                    "repo": st.repo,
-                    "path": st.tree.path,
-                    "branch": st.tree.branch,
-                    "verdict": st.verdict,
-                    "idle_days": round(st.idle_days, 2),
-                    "blockers": st.blockers,
-                    **({"bytes": sizes[st.tree.path]} if args.sizes else {}),
-                }
-                for st in states
-            ],
+            worktrees=[_worktree_row(st, sizes) for st in states],
             other_worktrees=[
                 {
                     **dataclasses.asdict(o),
                     **(o.size(sizes) if args.sizes else {}),
+                    "worktrees": [_worktree_row(inside[p], sizes) for p in o.paths if p in inside],
                 }
                 for o in others
             ],
+            ignored_blockers=[{"rule": rule, "worktrees": n} for rule, n in held],
         )
         return code
     res.print_problems()
-    if not states:
-        if not res.failures:
-            print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
-        print_other_worktrees(others, linked, sizes)
+    if args.rules:
+        print_disposable_rules(held)
         return code
-    summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
-    print(f"{len(states)} agent worktrees ({summary})")
-    cols = "repo\tworktree\tbranch\tverdict\tidle_days" + ("\tsize" if args.sizes else "")
-    print(cols + "\tdetail")
+    if states:
+        summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
+        print(f"{len(states)} agent worktrees ({summary})")
+        cols = "repo\tworktree\tbranch\tverdict\tidle_days\tmerged_into"
+        print(cols + ("\tsize" if args.sizes else "") + "\tdetail")
+    elif not res.failures:
+        print(f"0 agent worktrees under {', '.join(str(r) for r in CFG.scan_roots)}")
     for st in states:
         size = ""
         if args.sizes:
@@ -1217,25 +1382,26 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
             size = "\t" + (fmt(b) if b is not None else "?")
         print(
             f"{st.repo.name}\t{st.tree.path.name}\t{st.tree.branch or '(detached)'}\t"
-            f"{st.verdict}\t{st.idle_days:.1f}{size}\t{st.detail}"
+            f"{st.verdict}\t{st.idle_days:.1f}\t{st.merged_into or '-'}{size}\t{st.detail}"
         )
-    common = common_ignored_blockers(states)
-    if common:
-        print("held back most by: " + ", ".join(f"{rule} ({n})" for rule, n in common))
+    if held:
+        print("held back most by: " + ", ".join(f"{rule} ({n})" for rule, n in held[:5]))
         print(
-            "next: if those are generated files, declare them in "
-            f'{tilde(CONFIG_PATH)}: worktree_disposable = ["{common[0][0]}"]'
+            "next: `diskguard worktrees --rules` prints those that many worktrees share as a "
+            f"worktree_disposable setting for {tilde(CONFIG_PATH)}; keep the generated ones"
         )
-    print(
-        "next: `diskguard sweep --only worktrees --dry-run`; removable = clean, idle "
-        f">= {CFG.worktree_idle_days:g}d, unused; branches are always kept"
-    )
-    print_other_worktrees(others, linked, sizes)
+    if states:
+        print(
+            "next: `diskguard sweep --only worktrees --dry-run`; removable = clean, idle "
+            f">= {CFG.worktree_idle_days:g}d, unused; branches are always kept"
+        )
+    print_other_worktrees(others, inside, linked, sizes)
     return code
 
 
 def print_other_worktrees(
     others: list[WorktreeFolder],
+    inside: dict[Path, WorktreeState],
     linked: list[tuple[Path, Worktree]],
     sizes: dict[Path, int | None],
 ) -> None:
@@ -1249,7 +1415,8 @@ def print_other_worktrees(
         "folders; dependency folders and caches in those under the scan roots still go after "
         f"{CFG.artifact_idle_days:g} idle days"
     )
-    print("repo\tworktrees\tfolder" + ("\tsize" if sizes else ""))
+    print("repo\tworktrees\tmerged\tready\tfolder" + ("\tsize" if sizes else ""))
+    most: tuple[int, Path] | None = None
     for o in others:
         size = ""
         if sizes:
@@ -1259,11 +1426,166 @@ def print_other_worktrees(
                 size = f"\t{missing}"
             else:
                 size = f"\t{fmt(total['bytes'])}" + (f" ({missing})" if total["unsized"] else "")
-        print(f"{tilde(o.repo)}\t{len(o.paths)}\t{tilde(o.folder)}{size}")
+        merged = [st for p in o.paths if (st := inside.get(p)) and st.merged_into]
+        ready = sum(st.verdict == "removable" for st in merged)
+        if merged and (most is None or len(merged) > most[0]):
+            most = len(merged), o.folder
+        print(f"{tilde(o.repo)}\t{len(o.paths)}\t{len(merged)}\t{ready}\t{tilde(o.folder)}{size}")
+    if most:
+        print(
+            f"next: `diskguard remove --dry-run {shlex.quote(str(most[1]))}` shows which are "
+            "ready, which means merged, clean, idle and unused, and what keeps the rest"
+        )
     if marker := next((m for o in others if (m := marker_for(o.folder, linked))), None):
         print(
             f'next: if agents made them, add "{marker}" to agent_worktree_markers in '
             f"{tilde(CONFIG_PATH)} (setting it replaces the default list, so keep those entries)"
+        )
+
+
+# ---------------------------------------------------------------- remove: finished worktrees
+
+
+def _select_worktrees(
+    linked: list[tuple[Path, Worktree]], targets: list[Path]
+) -> tuple[list[tuple[Path, Worktree]], list[str]]:
+    """The linked worktrees at or under targets, and what is wrong with the targets."""
+    chosen: dict[Path, tuple[Path, Worktree]] = {}
+    problems = []
+    located = [(_resolve(wt.path), repo, wt) for repo, wt in linked]
+    for target in targets:
+        top = _resolve(target)
+        under = [(real, repo, wt) for real, repo, wt in located if is_within(real, top)]
+        free = [hit for hit in under if not in_managed_pool(hit[2].path)]
+        if not under:
+            problems.append(f"no worktree of a repository under scan_roots is at or in {target}")
+        elif not free:
+            problems.append(f"{target} is in a pool that treehouse or no-mistakes manages itself")
+        chosen |= {real: (repo, wt) for real, repo, wt in free}
+    return list(chosen.values()), problems
+
+
+def _without(st: WorktreeState, rules: list[str]) -> WorktreeState:
+    """st as if these worktree_disposable rules were in force."""
+    left = tuple(
+        b
+        for b in st.blockers
+        if not b.startswith(IGNORED_DATA)
+        or not _declared_disposable(b.removeprefix(IGNORED_DATA), st.repo, rules)
+    )
+    verdict = "removable" if st.verdict == "unsafe" and not left else st.verdict
+    return dataclasses.replace(st, verdict=verdict, blockers=left)
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    """Remove the finished worktrees at or under the given paths. The user names the
+    folder, so no agent marker is needed; every other rule of the sweep holds, and the
+    work must be merged. Branches stay, so no commit is lost either way."""
+    try:
+        for rule in args.discard:
+            _parse_disposable_rule(rule)
+    except ConfigError as exc:
+        print(f"error: --discard: {exc}", file=sys.stderr)
+        return 2
+    idle_days = CFG.worktree_idle_days if args.idle_days is None else args.idle_days
+    res = Result("remove")
+    linked = list(linked_worktrees(res))
+    targets = [Path(p).expanduser().absolute() for p in args.paths]
+    chosen, problems = _select_worktrees(linked, targets)
+    if problems:
+        res.print_problems()
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
+        print("help: `diskguard worktrees` lists the folders that hold worktrees", file=sys.stderr)
+        return 1 if res.failures else 2
+    done: list[WorktreeState] = []
+    kept: list[tuple[WorktreeState, str]] = []
+    before = free_bytes()
+    with contextlib.nullcontext(True) if args.dry_run else sweep_lock("worktrees") as acquired:
+        if not acquired:
+            print("error: a worktree sweep is running; try again when it is done", file=sys.stderr)
+            return 1
+        workers = WALK_THREADS if args.dry_run else 1
+        for seen in inspect_worktrees(res, chosen, idle_days, workers=workers):
+            st = _without(seen, args.discard)
+            if st.verdict != "removable":
+                kept.append((st, st.verdict))
+            elif not (st.merged_into or args.unmerged):
+                kept.append((st, "unmerged"))
+            elif args.dry_run or git_remove_worktree(st, res):
+                done.append(st)
+                res.take(st.tree.path)
+                if not args.dry_run:  # a large checkout takes a while
+                    log(f"removed {st.tree.path} (branch {st.tree.branch} kept)")
+            else:
+                kept.append((st, "git refused"))
+        if not args.dry_run:
+            for repo in {st.repo for st in done}:
+                run(["git", "-C", str(repo), "worktree", "prune"], check=False)
+    after = free_bytes()
+    sizes = measure(res.targets) if args.dry_run else {}
+    if not args.dry_run:
+        res.bytes = max(0, after - before)
+        record_history(["remove"], [res], before, after)
+    # A worktree that was named itself and stays is not what was asked for.
+    named = {_resolve(t) for t in targets}
+    refused = any(_resolve(st.tree.path) in named for st, _ in kept)
+    code = 1 if res.failures or refused else 0
+    held = ignored_blockers(st for st, _ in kept)
+    if args.json:
+        emit_json(
+            "remove",
+            dry_run=args.dry_run,
+            free_bytes_before=before,
+            free_bytes=after,
+            errors=res.failures,
+            notes=res.notes,
+            removed=[_worktree_row(st, sizes) for st in done],
+            kept=[{**_worktree_row(st, {}), "reason": reason} for st, reason in kept],
+            ignored_blockers=[{"rule": rule, "worktrees": n} for rule, n in held],
+        )
+        return code
+    res.print_problems()
+    verb = "would remove" if args.dry_run else "removed"
+    size = f" ({fmt(sum(b or 0 for b in sizes.values()))} apparent)" if sizes else ""
+    print(f"{verb} {len(done)} of {len(done) + len(kept)} worktrees{size}; every branch is kept")
+    rows = [(st, verb, "") for st in done if args.dry_run]  # a real run has just listed them
+    rows += [(st, f"kept: {reason}", st.detail) for st, reason in kept]
+    if rows:
+        print("action\tworktree\tbranch\tmerged_into\tidle_days\tdetail")
+    for st, action, detail in rows:
+        print(
+            f"{action}\t{tilde(st.tree.path)}\t{st.tree.branch or '(detached)'}\t"
+            f"{st.merged_into or '-'}\t{st.idle_days:.1f}\t{detail}"
+        )
+    if not args.dry_run:
+        print(describe_change(before, after))
+    print_remove_hints(kept, held, idle_days, dry_run=args.dry_run and bool(done))
+    return code
+
+
+def print_remove_hints(
+    kept: list[tuple[WorktreeState, str]],
+    held: list[tuple[str, int]],
+    idle_days: float,
+    *,
+    dry_run: bool,
+) -> None:
+    reasons = collections.Counter(reason for _, reason in kept)
+    if dry_run:
+        print("next: the same command without --dry-run removes them")
+    if held:
+        print(
+            f"next: {len(held)} ignored paths hold worktrees back, most often {held[0][0]} "
+            f"({held[0][1]}); declare the generated ones (`diskguard worktrees --rules`), or "
+            "drop one this time with --discard PATH"
+        )
+    if reasons["recent"]:
+        print(f"next: {reasons['recent']} idle for less than {idle_days:g} days; see --idle-days")
+    if reasons["unmerged"]:
+        print(
+            f"next: {reasons['unmerged']} have commits that no main branch has, as of the last "
+            "fetch; --unmerged removes these too, and their branches keep the commits"
         )
 
 
@@ -3182,19 +3504,25 @@ def known_spots() -> list[Spot]:
 
 
 def worktree_spots(res: Result) -> list[tuple[Spot, tuple[Path, ...]]]:
-    """The folders of the worktrees outside the agent folders, each with the worktrees to
-    measure: the folder itself may hold much more."""
+    """The folders that hold worktrees, each with the worktrees to measure: the folder
+    itself may hold much more."""
+    linked = list(linked_worktrees(res))
+    kinds = [
+        (True, "agent worktrees", "`diskguard worktrees` says what keeps each"),
+        (False, "worktrees", "`diskguard remove --dry-run {}` lists the finished ones"),
+    ]
     return [
         (
             Spot(
                 "ai",
-                f"worktrees of {tilde(f.repo)} ({len(f.paths)})",
+                f"{label} of {tilde(f.repo)} ({len(f.paths)})",
                 f.folder,
-                "no sweep removes these; `git worktree remove` the finished ones",
+                hint.format(shlex.quote(str(f.folder))),
             ),
             f.paths,
         )
-        for f in other_worktree_folders(res, linked_worktrees(res))
+        for agent, label, hint in kinds
+        for f in worktree_folders(res, linked, agent=agent)
     ]
 
 
@@ -3869,10 +4197,39 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser(
         "worktrees",
         parents=[as_json],
-        help="list AI-agent worktrees and whether each is removable, and where others are",
+        help="list git worktrees: which are merged, which are removable, and why not",
     )
     w.add_argument("--sizes", action="store_true", help="also size each worktree (slower)")
+    w.add_argument(
+        "--rules",
+        action="store_true",
+        help="print the ignored paths that hold worktrees back as a worktree_disposable setting",
+    )
     w.set_defaults(func=cmd_worktrees)
+    rm = sub.add_parser(
+        "remove",
+        parents=[as_json],
+        help="remove the merged, clean, idle git worktrees at or under PATH; keeps branches",
+    )
+    rm.add_argument("paths", nargs="+", metavar="PATH", help="a worktree, or a folder of them")
+    rm.add_argument("--dry-run", action="store_true")
+    rm.add_argument(
+        "--unmerged", action="store_true", help="also those whose commits are only on their branch"
+    )
+    rm.add_argument(
+        "--idle-days",
+        type=_nonneg_float,
+        metavar="N",
+        help=f"only those idle so long (default: {CFG.worktree_idle_days:g})",
+    )
+    rm.add_argument(
+        "--discard",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="ignored output that is safe to lose, as in worktree_disposable; repeatable",
+    )
+    rm.set_defaults(func=cmd_remove)
     cf = sub.add_parser("config", help="show effective configuration")
     cf.add_argument("--init", action="store_true", help="write a commented config template")
     cf.set_defaults(func=cmd_config)

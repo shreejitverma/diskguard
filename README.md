@@ -25,7 +25,7 @@ These are the patterns diskguard was built from, measured on a 1 TB Mac that wen
 | Source | Mechanism | What diskguard does |
 |---|---|---|
 | Chrome `code_sign_clone` dirs (macOS) | Chrome copies its app bundle to a temp dir for code-sign checks and deletes it only on a clean exit. Agent browser sessions (for example `chrome-devtools-mcp`) that kill Chrome leak one per launch, about 1.5 GB apparent each, at several per minute under load | `sweep --only chrome` every 5 minutes |
-| Agent git worktrees | Claude Code, Codex, Cursor, Gemini and Conductor create a full checkout per task and rarely remove it | `worktrees` lists them; the sweep removes clean, idle ones and keeps the branch |
+| Agent git worktrees | Claude Code, Codex, Cursor, Gemini and Conductor create a full checkout per task and rarely remove it | `worktrees` lists them; the sweep removes clean, idle ones and keeps the branch; `remove` clears a folder of merged ones |
 | Per-job virtualenvs and `node_modules` | Pipelines create a full environment per job | `sweep --only artifacts` removes them from idle projects, and sooner from idle agent worktrees |
 | Model weights | Hugging Face, Ollama, LM Studio and llama.cpp keep every model ever tried | `models` lists them by size and last use; it never deletes one |
 | Abandoned model downloads | An interrupted download leaves its partial file | `sweep --only partials` removes those idle for 3 days |
@@ -56,7 +56,8 @@ Look (read-only):
 ```sh
 diskguard status                   # free space, schedule, archives, failing sweeps; the default
 diskguard report [--category ai|dev-cache|vm|user]   # where the space is, and how to reclaim it
-diskguard worktrees [--sizes]      # agent worktrees and what keeps each from being removed; where others are
+diskguard worktrees [--sizes]      # git worktrees: which are merged, which are removable, and what keeps the rest
+diskguard worktrees --rules        # the generated paths that hold worktrees back, as a config setting
 diskguard models [--idle-days N]   # local model weights by size and last use
 diskguard candidates               # repos idle >= 90 days, downloads unused >= 60 days
 diskguard archives [--verify]      # what is archived; --verify checks every MD5 on the remote
@@ -70,6 +71,7 @@ Act:
 ```sh
 diskguard sweep [--dry-run] [--only chrome,worktrees,treehouse,artifacts,partials,xcode,caches]
                 [--if-below GIB] [--verbose]
+diskguard remove PATH... [--dry-run] [--unmerged] [--idle-days N] [--discard RULE]   # finished worktrees
 diskguard archive PATH... [--dry-run] [--keep] [--include-regenerable]
 diskguard restore PATH [--to DIR]
 diskguard install [--uninstall]
@@ -81,7 +83,7 @@ Exit codes: 0 success, 1 something failed or is unhealthy, 2 wrong usage or conf
 ## For agents and scripts
 
 Text output is tab-separated with a summary line first and a `next:` hint last, so it reads well for people and for agents.
-`--json` on any read-only command except `config`, and on `sweep`, prints one document to stdout and sends progress to stderr:
+`--json` on any read-only command except `config`, and on `sweep` and `remove`, prints one document to stdout and sends progress to stderr:
 
 ```sh
 diskguard status --json | jq '.free_bytes, .low, .failing_sweeps'
@@ -104,7 +106,7 @@ Nothing is deleted unless it is reproducible or verified elsewhere.
 When in doubt, diskguard keeps the data and says why.
 
 - **Agent worktrees** are removed only when all of these hold:
-  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so no sweep removes a hand-made worktree: `diskguard worktrees` lists it, `diskguard report` sizes it, and only the artifact rule below applies inside it, if it lies under `scan_roots`;
+  - the path matches an agent marker (default `/.claude/worktrees/`, `/.codex/worktrees/`, `/.cursor/worktrees/`, `/.gemini/worktrees/`, `/.worktrees/`, `/conductor/workspaces/`), so no sweep removes a hand-made worktree: `diskguard worktrees` lists it, `diskguard report` sizes it, [`diskguard remove`](#finished-worktrees) removes it when you name it, and only the artifact rule below applies inside it, if it lies under `scan_roots`;
   - it is unlocked, no process works in it, has a file in it open or names it on its command line, and no launchd job, systemd unit or cron table names it;
   - it has been idle for 3 days by HEAD and reflog (not the index, which read-only `git status` rewrites);
   - it has no modified or untracked files, and every gitignored entry is regenerable output (`.venv`, `node_modules`, caches) or [declared disposable](#project-output-in-worktrees), because `git worktree remove` deletes ignored files and an ignored `.env` or `data/` must keep the worktree;
@@ -217,9 +219,35 @@ Unknown keys, wrong types and relative paths are errors, never silently ignored,
 
 After changing `low_space_gib`, run `diskguard install` again, because the hourly job carries the value.
 
+### Finished worktrees
+
+`diskguard remove PATH...` removes the finished worktrees at or under each path.
+They may be anywhere, but their repository must be under `scan_roots`.
+Naming the path replaces the agent marker; every other rule of the sweep holds, and the work must also be merged.
+Run it with `--dry-run` first: it lists each worktree with the reason it would stay.
+
+```sh
+diskguard remove --dry-run ~/github/mysite-wt
+diskguard remove ~/github/mysite-wt
+```
+
+Merged means that the default branch of `origin`, or `main` or `master`, has all of the worktree's commits, or the same changes squashed into one commit or rebased.
+It is judged offline as of your last `git fetch`, so fetch first.
+A squash that was edited while merging is not recognised, and the worktree is kept.
+A worktree without commits of its own counts as merged.
+
+- `--unmerged` also removes worktrees whose commits are only on their branch.
+  The branch is kept, so no commit is lost.
+- `--idle-days N` replaces `worktree_idle_days` for this run.
+- `--discard RULE` treats an ignored path as [generated](#project-output-in-worktrees) for this run, and can be repeated.
+
+Worktrees in the treehouse and no-mistakes pools are left to those tools.
+The exit code is 1 if a worktree that you named itself was kept, and 0 if only others in a folder were.
+
 ### Worktrees in other folders
 
 If your agents keep worktrees somewhere else, such as `~/github/mysite-wt/`, `diskguard worktrees` lists the folder but no sweep removes the worktrees in it.
+[`diskguard remove`](#finished-worktrees) clears it once.
 Under `scan_roots`, idle dependency folders and caches inside them still go after `artifact_idle_days`.
 To have the folder swept by the same rules as the agent folders, add the absolute path that the last line of `diskguard worktrees` suggests to `agent_worktree_markers`.
 The key is a list of text to find in the worktree's absolute path, so `~` never matches.
@@ -231,8 +259,9 @@ Worktrees in the treehouse (`~/.treehouse`) and no-mistakes (`~/.no-mistakes/wor
 ### Project output in worktrees
 
 An idle worktree is kept if it holds ignored files that diskguard cannot prove are generated, such as a site exported to `public/`.
-`diskguard worktrees` shows what holds back the most worktrees.
-If you know a path is generated, declare it:
+`diskguard worktrees` shows what holds back the most worktrees, and `diskguard worktrees --rules` prints the paths that at least 3 worktrees of a repository share as a setting to paste into the config.
+Keep only the paths that a build can write again.
+Paths that look like secrets or local state, such as `.env`, `*.pem`, `*.db` and `.wrangler`, are never suggested:
 
 ```toml
 worktree_disposable = ["~/github/mysite:public/data", "build"]   # "[<repo path>:]<path in the worktree>"
@@ -241,7 +270,7 @@ worktree_disposable = ["~/github/mysite:public/data", "build"]   # "[<repo path>
 A rule covers everything beneath the path.
 The first folder must be spelled out; after it, `*` matches within one folder name.
 Without a repo path, the rule applies to the worktrees of every repo, so give one unless the name is always generated.
-It applies only to files that git ignores in agent worktrees, never to tracked or untracked work.
+It applies only to files that git ignores in worktrees, never to tracked or untracked work, both in sweeps of agent worktrees and in `diskguard remove`.
 Rules come only from your own config; a repository cannot declare its files disposable.
 
 Environment overrides: `DISKGUARD_REMOTE`, `DISKGUARD_REMOTE_ROOT`, `DISKGUARD_STATE`, `DISKGUARD_LOW_SPACE_GIB`.

@@ -1609,14 +1609,21 @@ def cmd_remove(args: argparse.Namespace) -> int:
         for problem in problems:
             print(f"error: {problem}", file=sys.stderr)
         print("help: `diskguard worktrees` lists the folders that hold worktrees", file=sys.stderr)
-        return 1 if res.failures else 2
+        if not res.failures:
+            return 2
+        if args.json:
+            emit_json("remove", errors=[*res.failures, *problems])
+        return 1
     done: list[WorktreeState] = []
     kept: list[tuple[WorktreeState, str]] = []
     missing: list[Path] = []
     before = free_bytes()
     with contextlib.nullcontext(True) if args.dry_run else sweep_lock("worktrees") as acquired:
         if not acquired:
-            print("error: a worktree sweep is running; try again when it is done", file=sys.stderr)
+            res.fail("a worktree sweep is running; try again when it is done")
+            res.print_problems()
+            if args.json:
+                emit_json("remove", errors=res.failures)
             return 1
         workers = WALK_THREADS if args.dry_run else 1
         try:

@@ -274,7 +274,22 @@ def test_remove_waits_for_no_sweep(env: Path, capsys: pytest.CaptureFixture[str]
         assert acquired
         assert dg.main(["remove", str(done)]) == 1
         assert "sweep is running" in capsys.readouterr().err
+        (error,) = run_json(capsys, "remove", str(done), code=1)["errors"]
+        assert "sweep is running" in error
         assert dg.main(["remove", "--dry-run", str(done)]) == 0
+    assert done.exists()
+
+
+def test_remove_says_in_json_that_a_repo_cannot_be_read(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The path may well be a worktree of that repository, so this is no wrong usage."""
+    repo = make_repo(env / "github/r")
+    done = beside(repo, "done")
+    (repo / ".git/config").write_text("[broken")
+    unread, unmatched = run_json(capsys, "remove", str(done), code=1)["errors"]
+    assert f"cannot list the worktrees of {repo}" in unread
+    assert str(done) in unmatched
     assert done.exists()
 
 

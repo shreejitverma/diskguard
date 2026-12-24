@@ -224,6 +224,7 @@ After changing `low_space_gib`, run `diskguard install` again, because the hourl
 `diskguard remove PATH...` removes the finished worktrees at or under each path.
 They may be anywhere, but their repository must be under `scan_roots`.
 Naming the path replaces the agent marker; every other rule of the sweep holds, and the work must also be merged.
+Naming a worktree to `diskguard remove` does not count as using it, nor does a shell or launcher around the command that names it; any other process that names it does, and so does running diskguard from inside it.
 Run it with `--dry-run` first: it lists each worktree with the reason it would stay.
 
 ```sh
@@ -261,7 +262,7 @@ Worktrees in the treehouse (`~/.treehouse`) and no-mistakes (`~/.no-mistakes/wor
 
 An idle worktree is kept if it holds ignored files that diskguard cannot prove are generated, such as a site exported to `public/`.
 `diskguard worktrees` shows what holds back the most worktrees, and `diskguard worktrees --rules` prints the paths that at least 3 worktrees of a repository share as a setting to paste into the config.
-It leaves out a path if, in any of those worktrees, its name or anything inside it looks like a secret, the state of a tool or a repository (`.env*`, `*.pem`, `*.db`, `*.tfstate`, `.claude`, `.git` and similar), or cannot be read.
+It leaves out a path if, in any worktree of the repository, even one that is recent, locked or in use, its name or anything inside it looks like a secret, the state of a tool or a repository (`.env*`, `*.pem`, `*.db`, `*.tfstate`, `.claude`, `.git` and similar), or cannot be read.
 That is a guess from names, so keep only the paths that a build can write again:
 
 ```toml

@@ -973,13 +973,14 @@ def classify_worktree(
     jobs_known: bool,
     now: float,
     idle_days: float,
+    ignore_own_arguments: bool = False,
 ) -> WorktreeState:
     """scheduled is the text of all scheduled commands; without jobs_known some are
     missing from it, so nothing is removable."""
     idle = age_days(worktree_last_activity(wt.path), now)
     if wt.locked:
         return WorktreeState(repo, wt, "locked", idle)
-    if used_by({wt.path}, cwds, scheduled):
+    if used_by({wt.path}, cwds, scheduled, ignore_own_arguments=ignore_own_arguments):
         return WorktreeState(repo, wt, "in-use", idle)
     if idle < idle_days:
         return WorktreeState(repo, wt, "recent", idle)
@@ -1022,7 +1023,7 @@ def _is_present(path: Path) -> bool:
 
 
 def worktree_inspector(
-    res: Result, now: float, idle_days: float
+    res: Result, now: float, idle_days: float, *, ignore_own_arguments: bool = False
 ) -> Callable[[Path, Worktree], WorktreeState | None]:
     """A function that gives the verdict on one worktree, or None if it is gone.
     Scheduled jobs that cannot be read go to res."""
@@ -1035,7 +1036,16 @@ def worktree_inspector(
         try:
             if not _is_present(wt.path):
                 return None
-            return classify_worktree(repo, wt, cwds, scheduled, not unread_jobs, now, idle_days)
+            return classify_worktree(
+                repo,
+                wt,
+                cwds,
+                scheduled,
+                not unread_jobs,
+                now,
+                idle_days,
+                ignore_own_arguments,
+            )
         except FileNotFoundError:
             return None
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1173,10 +1183,13 @@ def inspect_worktrees(
     idle_days: float,
     *,
     workers: int = 1,
+    ignore_own_arguments: bool = False,
 ) -> Iterator[WorktreeState]:
     """The verdict on each worktree in linked that still exists, and whether its work is
     merged. With one worker each is formed only when it is asked for."""
-    inspect = worktree_inspector(res, time.time(), idle_days)
+    inspect = worktree_inspector(
+        res, time.time(), idle_days, ignore_own_arguments=ignore_own_arguments
+    )
     bases = functools.lru_cache(maxsize=None)(base_branches)
 
     def one(item: tuple[Path, Worktree]) -> WorktreeState | None:
@@ -1270,7 +1283,6 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
     that is not in git or regenerable. `git worktree remove` keeps the branch,
     so every commit stays reachable."""
     res = Result("agent-worktrees")
-    touched: set[Path] = set()
     for st in agent_worktrees(res, time.time(), linked_worktrees(res)):
         if st.verdict != "removable":
             res.skipped += 1
@@ -1279,15 +1291,11 @@ def sweep_agent_worktrees(dry_run: bool) -> Result:
             elif st.verdict == "unsafe":
                 res.notes.append(f"kept {st.tree.path}: {st.detail}")
             continue
-        if not dry_run:
-            if not git_remove_worktree(st, res):
-                continue
-            touched.add(st.repo)
+        if not dry_run and not git_remove_worktree(st, res):
+            continue
         res.take(st.tree.path)
         verb = "would remove" if dry_run else "removed"
         res.notes.append(f"{verb} {st.tree.path} (branch {st.tree.branch} kept)")
-    for repo in touched:
-        run(["git", "-C", str(repo), "worktree", "prune"], check=False)
     return res
 
 
@@ -1339,32 +1347,32 @@ def _is_precious(name: str) -> bool:
     )
 
 
-def _ignored_paths(states: Iterable[WorktreeState]) -> dict[str, list[Path]]:
-    """The ignored paths that hold worktrees back, by the rule that would declare them,
-    most frequent first. Names of what may be precious are left out, and so are those that
-    a rule would read as a pattern."""
-    found: dict[str, list[Path]] = {}
+def ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
+    """The rules that would declare the ignored paths that hold worktrees back, and how
+    many worktrees each would help, most frequent first. Names of what may be precious are
+    left out, and so are those that a rule would read as a pattern. That is what blocks, not
+    what is safe to lose: print_disposable_rules looks inside before it suggests one."""
+    found: collections.Counter[str] = collections.Counter()
     for st in states:
         for blocker in st.blockers:
             entry = blocker.removeprefix(IGNORED_DATA)
             if entry == blocker or re.search(r"[*?\[:]", entry) or not entry.isprintable():
                 continue
             if not any(_is_precious(part) for part in entry.split("/")):
-                found.setdefault(f"{tilde(st.repo)}:{entry}", []).append(st.tree.path / entry)
-    return dict(sorted(found.items(), key=lambda kv: (-len(kv[1]), kv[0])))
-
-
-def ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
-    """Each such rule and how many worktrees it would help. That is what blocks, not what
-    is safe to lose: print_disposable_rules looks inside before it suggests one."""
-    return [(rule, len(paths)) for rule, paths in _ignored_paths(states).items()]
+                found[f"{tilde(st.repo)}:{entry}"] += 1
+    return sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 def _precious_inside(path: Path) -> str:
     """The first thing under path that no build writes, or that cannot be read; "" if
-    there is none."""
-    if path.is_symlink() or path.is_file():  # only the link goes with the worktree
+    there is none, or no path."""
+    try:
+        if not stat.S_ISDIR(path.lstat().st_mode):  # of a link, only the link itself goes
+            return ""
+    except (FileNotFoundError, NotADirectoryError):
         return ""
+    except OSError:
+        return f"{path} cannot be read"
     unreadable: list[OSError] = []
     for folder, dirs, files in os.walk(path, onerror=unreadable.append):
         if found := next(filter(_is_precious, [*dirs, *files]), None):
@@ -1374,11 +1382,16 @@ def _precious_inside(path: Path) -> str:
     return f"{unreadable[0].filename} cannot be read" if unreadable else ""
 
 
-def print_disposable_rules(held: dict[str, list[Path]]) -> None:
+def print_disposable_rules(
+    held: list[tuple[str, int]], linked: list[tuple[Path, Worktree]]
+) -> None:
     """A worktree_disposable setting for the config file. It keeps the rules in force,
     and leaves out what too few worktrees share to look generated and what holds
-    something precious in any of them."""
-    shared = {rule: paths for rule, paths in held.items() if len(paths) >= SHARED_BY}
+    something precious in any worktree of the repository, because a rule applies to all."""
+    shared = {rule: count for rule, count in held if count >= SHARED_BY}
+    trees: dict[str, list[Path]] = {}
+    for repo, wt in linked:
+        trees.setdefault(tilde(repo), []).append(wt.path)
     left_out = {}
     print("# Likely build output, going by its name, its contents and how many worktrees have it.")
     print("# Keep only what a build can write again: removing a worktree deletes these files.")
@@ -1386,14 +1399,15 @@ def print_disposable_rules(held: dict[str, list[Path]]) -> None:
     for rule in CFG.worktree_disposable:
         print(f"  {json.dumps(rule, ensure_ascii=False)},")
     with concurrent.futures.ThreadPoolExecutor(WALK_THREADS) as pool:
-        looks = {rule: pool.map(_precious_inside, paths) for rule, paths in shared.items()}
+        looks = {}
+        for rule in shared:
+            repo_name, _, entry = rule.rpartition(":")
+            looks[rule] = pool.map(_precious_inside, [t / entry for t in trees[repo_name]])
         for rule, look in looks.items():
             if found := next(filter(None, look), ""):
                 left_out[rule] = found
             else:
-                print(
-                    f"  {json.dumps(rule, ensure_ascii=False)},  # in {len(shared[rule])} worktrees"
-                )
+                print(f"  {json.dumps(rule, ensure_ascii=False)},  # in {shared[rule]} worktrees")
     print("]")
     for rule, found in left_out.items():
         print(f"# left out: {json.dumps(rule, ensure_ascii=False)} has {json.dumps(found)}")
@@ -1461,7 +1475,7 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
         return code
     res.print_problems()
     if args.rules:
-        print_disposable_rules(_ignored_paths([*states, *inside.values()]))
+        print_disposable_rules(held, linked)
         return code
     if states:
         summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
@@ -1602,7 +1616,9 @@ def cmd_remove(args: argparse.Namespace) -> int:
             return 1
         workers = WALK_THREADS if args.dry_run else 1
         try:
-            for seen in inspect_worktrees(res, chosen, idle_days, workers=workers):
+            for seen in inspect_worktrees(
+                res, chosen, idle_days, workers=workers, ignore_own_arguments=True
+            ):
                 st = _without(seen, args.discard)
                 if st.verdict != "removable":
                     kept.append((st, st.verdict))
@@ -1619,10 +1635,6 @@ def cmd_remove(args: argparse.Namespace) -> int:
             # What is gone by now must still be told and recorded.
             seen_all = f"{len(done) + len(kept)} of {len(chosen)}"
             res.fail(f"stopped after {seen_all} worktrees: {exc}")
-        if not args.dry_run:
-            for repo in {st.repo for st in done}:
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    run(["git", "-C", str(repo), "worktree", "prune"], check=False)
     after = free_bytes()
     sizes = measure(res.targets) if args.dry_run else {}
     if not args.dry_run:
@@ -1996,16 +2008,21 @@ def _ps(flags: str, columns: str) -> str:
     return r.stdout
 
 
-def process_commands() -> str:
-    """Command lines of all visible processes but this invocation of diskguard. A program
-    started as /x/.venv/bin/python from another folder may hold nothing under .venv open:
-    that path is a link to an interpreter elsewhere. The Pythons of Homebrew and
-    python.org even replace it on their command line, and leave it only in the
-    variable __PYVENV_LAUNCHER__, which they add at the end of their environment."""
+def process_commands(*, ignore_own_arguments: bool = False) -> str:
+    """Command lines of all visible processes. With ignore_own_arguments, only the
+    interpreter and the script of this one, and nothing of the shells and launchers it was
+    started through. A program started as /x/.venv/bin/python from another folder may
+    hold nothing under .venv open: that path is a link to an interpreter elsewhere. The
+    Pythons of Homebrew and python.org even replace it on their command line, and leave it
+    only in the variable __PYVENV_LAUNCHER__, which they add at the end of their
+    environment."""
     processes, lines = _all_processes()
     if not any(command for _, command in processes.values()):  # at minimum our own
         raise RuntimeError("the list of processes has no command lines")
-    own = _own_invocation(processes)
+    own: set[int] = set()
+    if ignore_own_arguments:
+        own = _own_invocation(processes)
+        lines += [sys.executable, os.path.abspath(sys.argv[0])]
     lines += [command for pid, (_, command) in processes.items() if pid not in own]
     if IS_MACOS:  # -E adds the environment
         # Only that variable, because others such as PWD do not tell what is in use.
@@ -2049,18 +2066,21 @@ def _garbled_by_ps(path: Path) -> bool:
     return IS_MACOS and any(not c.isprintable() or c > "\uffff" for c in str(path))
 
 
-def used_by(roots: set[Path], cwds: set[Path], scheduled: str) -> str:
+def used_by(
+    roots: set[Path], cwds: set[Path], scheduled: str, *, ignore_own_arguments: bool = False
+) -> str:
     """Who uses one of these folders: "a process", "a scheduled job" or, if nobody,
     "". A process does if it works in the folder, has a file in it open or names it
     on its command line, which is read afresh on every call. Both sweeps decide by
     this, for the whole checkout: a program usually starts as a script or in a
-    working directory, and reaches .venv or node_modules from there. Raises OSError
-    if that cannot be told for a folder."""
+    working directory, and reaches .venv or node_modules from there. `remove` is told
+    the folders as arguments, so only it ignores its own. Raises OSError if that cannot
+    be told for a folder."""
     if any(in_use(root, cwds) for root in roots):
         return "a process"
     if any(names_path(scheduled, root, from_home=True) for root in roots):
         return "a scheduled job"
-    commands = process_commands()
+    commands = process_commands(ignore_own_arguments=ignore_own_arguments)
     if any(names_path(commands, root) for root in roots):
         return "a process"
     for root in roots:
@@ -4341,11 +4361,12 @@ def build_parser() -> argparse.ArgumentParser:
     rp.set_defaults(func=cmd_report)
     w = sub.add_parser(
         "worktrees",
-        parents=[as_json],
         help="list git worktrees: which are merged, which are removable, and why not",
     )
     w.add_argument("--sizes", action="store_true", help="also size each worktree (slower)")
-    w.add_argument(
+    output = w.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="print one JSON document")
+    output.add_argument(
         "--rules",
         action="store_true",
         help="print the ignored paths that hold worktrees back as a worktree_disposable setting",

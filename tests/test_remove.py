@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 import diskguard as dg
-from conftest import add_worktree, backdate_worktree, git, make_repo, run_json, running
+from conftest import OLD, add_worktree, backdate_worktree, git, make_repo, run_json, running
 
 
 def commit(cwd: Path, name: str, text: str = "x\n") -> None:
@@ -312,6 +312,68 @@ def test_naming_a_worktree_to_diskguard_is_not_using_it(env: Path, wrapped: bool
     assert not done.exists()
 
 
+def test_remove_keeps_the_worktree_that_diskguard_runs_from(env: Path) -> None:
+    """Only what follows the script is ignored, not the path of the script itself."""
+    done = beside(make_repo(env / "github/r"), "done")
+    ignore(env / "github/r", "tool.py")
+    (done / "tool.py").write_text(Path(dg.__file__).read_text())
+    backdate_worktree(done)
+    script = os.path.relpath(done / "tool.py", env)
+    call = f"cd {env}; {sys.executable} {script} remove --discard tool.py {done}; exit $?"
+    r = cli(env, "sh", "-c", call)
+    assert r.returncode == 1 and "kept: in-use" in r.stdout, r.stdout + r.stderr
+    assert done.exists()
+
+
+def test_a_sweep_keeps_a_worktree_that_its_own_command_line_names(env: Path) -> None:
+    """Only `remove` is given worktrees as arguments."""
+    wt = add_worktree(make_repo(env / "github/r"), "w")
+    backdate_worktree(wt)
+    r = cli(env, "sh", "-c", f": {wt}; {{dg}} sweep --only worktrees; exit $?")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert wt.exists()
+    r = cli(env, "sh", "-c", "{dg} sweep --only worktrees; exit $?")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not wt.exists()
+
+
+def test_a_sweep_keeps_the_environment_it_runs_from(env: Path) -> None:
+    project = env / "github/p"
+    (project / ".venv/bin").mkdir(parents=True)
+    (project / "pyproject.toml").write_text("")
+    (project / "uv.lock").write_text("")
+    (project / ".venv/pyvenv.cfg").write_text("")
+    (project / ".venv/bin/tool.py").write_text(Path(dg.__file__).read_text())
+    for path in sorted(project.rglob("*"), reverse=True):
+        os.utime(path, (OLD, OLD))
+    os.utime(project, (OLD, OLD))
+    sweep = ("sweep", "--only", "artifacts", "--dry-run")
+    r = cli(env, sys.executable, str(project / ".venv/bin/tool.py"), *sweep)
+    assert f"kept {project / '.venv'}: its project is used by a process" in r.stdout, r.stdout
+    r = cli(env, "sh", "-c", f"{{dg}} {' '.join(sweep)}; exit $?")
+    assert f"would remove {project / '.venv'}" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("command", ["remove", "sweep"])
+def test_a_worktree_that_was_moved_away_can_still_be_repaired(
+    env: Path, tmp_path: Path, command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its folder is missing for now, as on a disk that is not mounted. Without the record
+    of git, commits on a detached HEAD would be lost."""
+    repo = make_repo(env / "github/r")
+    done, moved = add_worktree(repo, "done"), add_worktree(repo, "moved")
+    git("checkout", "-q", "--detach", cwd=moved)
+    commit(moved, "only-here")
+    backdate_worktree(done)
+    moved.rename(tmp_path / "moved")
+    argv = ["remove", str(done)] if command == "remove" else ["sweep", "--only", "worktrees"]
+    assert dg.main(argv) == 0
+    assert not done.exists()
+    assert str(done) not in git("worktree", "list", cwd=repo)
+    git("worktree", "repair", str(tmp_path / "moved"), cwd=repo)
+    assert git("log", "-1", "--format=%s", cwd=tmp_path / "moved").strip() == "only-here"
+
+
 def test_a_program_that_names_the_worktree_and_runs_diskguard_still_uses_it(env: Path) -> None:
     """An agent told to work on a worktree may call diskguard itself."""
     done = beside(make_repo(env / "github/r"), "done")
@@ -329,10 +391,10 @@ def test_remove_that_stops_halfway_tells_what_is_gone(
     trees = [beside(repo, n) for n in ("a", "b", "c")]
     real, calls = dg.process_commands, iter(range(9))
 
-    def failing() -> str:
+    def failing(**kwargs: bool) -> str:
         if next(calls) == 2:
             raise RuntimeError("ps failed")
-        return real()
+        return real(**kwargs)
 
     monkeypatch.setattr(dg, "process_commands", failing)
     doc = run_json(capsys, "remove", str(trees[0].parent), code=1)
@@ -433,6 +495,44 @@ def test_a_folder_with_something_precious_in_one_worktree_is_no_rule(
     out = capsys.readouterr().out
     assert tomllib.loads(out) == {"worktree_disposable": [f"{dg.tilde(repo)}:dist"]}
     assert f'# left out: "{dg.tilde(repo)}:out" has "out/' in out
+
+
+@pytest.mark.parametrize("why", ["recent", "locked", "in-use", "listed by itself"])
+def test_a_rule_is_checked_in_worktrees_that_it_does_not_hold_back(
+    env: Path, why: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The rule would apply there too, once the worktree is idle."""
+    repo = make_repo(env / "github/r")
+    ignore(repo, "out", "dist")
+    for name in ("a", "b", "c", "d"):
+        wt = add_worktree(repo, name)
+        for folder in ("out", "dist") if name != "d" else ("out",):
+            (wt / folder).mkdir()
+            (wt / folder / "page.html").write_text("x")
+        backdate_worktree(wt)
+    (wt / "out/.env").write_text("KEY=1")
+    if why == "listed by itself":
+        git("add", "-f", "out/page.html", cwd=wt)
+        git("commit", "-qm", "page", cwd=wt)
+        backdate_worktree(wt)
+    elif why == "recent":
+        os.utime(wt)
+    elif why == "locked":
+        git("worktree", "lock", str(wt), cwd=repo)
+    with running("sh", "-c", "echo up; exec sleep 60", cwd=wt if why == "in-use" else "/"):
+        assert dg.main(["worktrees", "--rules"]) == 0
+    out = capsys.readouterr().out
+    assert tomllib.loads(out) == {"worktree_disposable": [f"{dg.tilde(repo)}:dist"]}
+    assert f'# left out: "{dg.tilde(repo)}:out" has "out/.env"' in out
+
+
+def test_rules_are_not_available_as_json(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The JSON lists what blocks without a look inside, which is no suggestion."""
+    with pytest.raises(SystemExit) as stopped:
+        dg.main(["worktrees", "--rules", "--json"])
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "not allowed with" in captured.err
 
 
 def test_precious_names_are_told_from_pages_about_secrets() -> None:

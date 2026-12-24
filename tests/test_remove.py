@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -88,6 +90,17 @@ def test_work_inside_a_merge_commit_is_not_taken_for_merged(env: Path) -> None:
     assert {line[0] for line in git("cherry", "main", "w", cwd=repo).splitlines()} == {"-"}
 
     (tree,) = [t for t in dg.list_worktrees(repo) if t.branch == "w"]
+    assert dg.merged_into(tree, dg.base_branches(repo)) is None
+
+
+def test_a_change_that_differs_in_whitespace_only_is_not_the_same(env: Path) -> None:
+    """git ignores whitespace when it pairs commits, and Python does not."""
+    repo = make_repo(env / "github/r")
+    wt = beside(repo, "w")
+    commit(wt, "a.py", "if a:\n    b()\n    c()\n")
+    commit(repo, "a.py", "if a:\n    b()\nc()\n")
+    assert git("cherry", "main", "w", cwd=repo).startswith("- ")
+    (tree,) = dg.list_worktrees(repo)[1:]
     assert dg.merged_into(tree, dg.base_branches(repo)) is None
 
 
@@ -255,7 +268,7 @@ def test_remove_text_ends_in_what_to_do_next(env: Path, capsys: pytest.CaptureFi
     out = capsys.readouterr().out
     assert out.startswith("would remove 1 of 4 worktrees (")
     assert "without --dry-run" in out and "--idle-days" in out and "--unmerged" in out
-    assert "/github/r:build (1)" in out and "--discard" in out
+    assert "1 ignored paths hold worktrees back" in out and "--discard" in out
 
     assert dg.main(["remove", str(done.parent)]) == 0
     out = capsys.readouterr().out
@@ -268,6 +281,80 @@ def test_remove_text_ends_in_what_to_do_next(env: Path, capsys: pytest.CaptureFi
         "kept: recent",
     ]
     assert "free: " in out and "without --dry-run" not in out
+
+
+def cli(env: Path, *command: str) -> subprocess.CompletedProcess[str]:
+    """Run a command that has {dg} for the real program, in a process of its own."""
+    config = env / "config.toml"
+    config.write_text(
+        f'scan_roots = ["{env / "github"}"]\nstate_dir = "{env / "state"}"\n'
+        f'log_dir = "{env / "logs"}"\nallow_container = true\n'
+    )
+    program = f"{sys.executable} {Path(dg.__file__)}"
+    return subprocess.run(
+        [part.replace("{dg}", program) for part in command],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "HOME": str(env), "DISKGUARD_CONFIG": str(config)},
+    )
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_naming_a_worktree_to_diskguard_is_not_using_it(env: Path, wrapped: bool) -> None:
+    """The shell hands over the full path, and agents wrap the command in `zsh -c`."""
+    done = beside(make_repo(env / "github/r"), "done")
+    if wrapped:
+        r = cli(env, "sh", "-c", f"{{dg}} remove {done}; exit $?")
+    else:
+        r = cli(env, sys.executable, str(Path(dg.__file__)), "remove", str(done))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not done.exists()
+
+
+def test_a_program_that_names_the_worktree_and_runs_diskguard_still_uses_it(env: Path) -> None:
+    """An agent told to work on a worktree may call diskguard itself."""
+    done = beside(make_repo(env / "github/r"), "done")
+    agent = "import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:]).returncode)"
+    call = [sys.executable, str(Path(dg.__file__)), "remove", str(done)]
+    r = cli(env, sys.executable, "-c", agent, str(done), *call)
+    assert r.returncode == 1 and "kept: in-use" in r.stdout
+    assert done.exists()
+
+
+def test_remove_that_stops_halfway_tells_what_is_gone(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(env / "github/r")
+    trees = [beside(repo, n) for n in ("a", "b", "c")]
+    real, calls = dg.process_commands, iter(range(9))
+
+    def failing() -> str:
+        if next(calls) == 2:
+            raise RuntimeError("ps failed")
+        return real()
+
+    monkeypatch.setattr(dg, "process_commands", failing)
+    doc = run_json(capsys, "remove", str(trees[0].parent), code=1)
+    assert actions(doc) == {"a": "removed", "b": "removed"}
+    assert doc["errors"] == ["stopped after 2 of 3 worktrees: ps failed"]
+    assert [wt.exists() for wt in trees] == [False, False, True]
+    assert run_json(capsys, "history")["sweeps"]["remove"]["removed"] == 2
+
+
+def test_a_repo_whose_branches_cannot_be_listed_has_nothing_merged(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    done = beside(make_repo(env / "github/r"), "done")
+    real = dg.run
+
+    def slow(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "for-each-ref" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(dg, "run", slow)
+    assert actions(run_json(capsys, "remove", str(done.parent))) == {"done": "unmerged"}
 
 
 # ------------------------------------------------------------ listing and rules
@@ -325,6 +412,44 @@ def test_no_rule_is_suggested_for_secrets_or_state(
     (env / "c.toml").write_text(out)
     loaded = dg.load_config(env / "c.toml", {})
     assert json.loads(json.dumps(loaded.worktree_disposable)) == ["site", rule]
+
+
+@pytest.mark.parametrize(
+    "precious", [".env", ".claude/x", "app.db-wal", "x/terraform.tfstate", "nested/.git/HEAD"]
+)
+def test_a_folder_with_something_precious_in_one_worktree_is_no_rule(
+    env: Path, precious: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """git reports an ignored folder as one entry and does not say what is in it."""
+    repo = make_repo(env / "github/r")
+    ignore(repo, "out", "dist")
+    for i in range(4):
+        wt = add_worktree(repo, f"w{i}")
+        for name in ("out/page.html", "dist/app.js", *([f"out/{precious}"] if i == 3 else [])):
+            (wt / name).parent.mkdir(parents=True, exist_ok=True)
+            (wt / name).write_text("x")
+        backdate_worktree(wt)
+    assert dg.main(["worktrees", "--rules"]) == 0
+    out = capsys.readouterr().out
+    assert tomllib.loads(out) == {"worktree_disposable": [f"{dg.tilde(repo)}:dist"]}
+    assert f'# left out: "{dg.tilde(repo)}:out" has "out/' in out
+
+
+def test_precious_names_are_told_from_pages_about_secrets() -> None:
+    kept = (".env", ".env.local", "secrets", "secrets.yaml", "client_secret_1.json", "api.token")
+    kept += ("credentials.json", ".credentials", "GITHUB_TOKEN", "app-secrets.json", "Server.KEY")
+    page = ("2010-secret-garland.md", "president-secretariat-photo", "tokenizer", "environment")
+    assert [n for n in (*kept, *page) if dg._is_precious(n)] == list(kept)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_a_folder_that_cannot_be_read_is_no_rule(tmp_path: Path) -> None:
+    (tmp_path / "out/closed").mkdir(parents=True)
+    (tmp_path / "out/closed").chmod(0)
+    try:
+        assert "cannot be read" in dg._precious_inside(tmp_path / "out")
+    finally:
+        (tmp_path / "out/closed").chmod(0o755)
 
 
 def test_report_counts_the_agent_worktrees(env: Path, capsys: pytest.CaptureFixture[str]) -> None:

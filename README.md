@@ -233,7 +233,8 @@ diskguard remove ~/github/mysite-wt
 
 Merged means that the default branch of `origin`, or `main` or `master`, has all of the worktree's commits, or the same changes squashed into one commit or rebased.
 It is judged offline as of your last `git fetch`, so fetch first.
-A squash that was edited while merging is not recognised, and the worktree is kept.
+A squash that was edited while merging, even in whitespace only, is not recognised, and the worktree is kept.
+Recognising squashed and rebased work needs git 2.39 or later.
 A worktree without commits of its own counts as merged.
 
 - `--unmerged` also removes worktrees whose commits are only on their branch.
@@ -260,8 +261,8 @@ Worktrees in the treehouse (`~/.treehouse`) and no-mistakes (`~/.no-mistakes/wor
 
 An idle worktree is kept if it holds ignored files that diskguard cannot prove are generated, such as a site exported to `public/`.
 `diskguard worktrees` shows what holds back the most worktrees, and `diskguard worktrees --rules` prints the paths that at least 3 worktrees of a repository share as a setting to paste into the config.
-Keep only the paths that a build can write again.
-Paths that look like secrets or local state, such as `.env`, `*.pem`, `*.db` and `.wrangler`, are never suggested:
+It leaves out a path if, in any of those worktrees, its name or anything inside it looks like a secret, the state of a tool or a repository (`.env*`, `*.pem`, `*.db`, `*.tfstate`, `.claude`, `.git` and similar), or cannot be read.
+That is a guess from names, so keep only the paths that a build can write again:
 
 ```toml
 worktree_disposable = ["~/github/mysite:public/data", "build"]   # "[<repo path>:]<path in the worktree>"

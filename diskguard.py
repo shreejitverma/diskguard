@@ -1059,10 +1059,19 @@ def base_branches(repo: Path) -> tuple[str, ...]:
     """The refs that finished work of repo ends up in: the default branch of origin, and
     main or master, there and here."""
     git = ["git", "-C", str(repo)]
-    default = run([*git, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], check=False)
-    names = [default.stdout.strip()] if default.returncode == 0 else []
-    names += [f"refs/{at}/{b}" for at in ("remotes/origin", "heads") for b in ("main", "master")]
-    listed = run([*git, "for-each-ref", "--format=%(refname)", *names], check=False).stdout
+    try:
+        default = run(
+            [*git, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], check=False, timeout=60
+        )
+        names = [default.stdout.strip()] if default.returncode == 0 else []
+        names += [
+            f"refs/{at}/{b}" for at in ("remotes/origin", "heads") for b in ("main", "master")
+        ]
+        listed = run(
+            [*git, "for-each-ref", "--format=%(refname)", *names], check=False, timeout=60
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ()  # nothing counts as merged
     return tuple(dict.fromkeys(n for n in names if n in listed.splitlines()))
 
 
@@ -1107,17 +1116,55 @@ def _landed_as_patches(git: list[str], base: str) -> bool:
         squash = run(
             [*git, "commit-tree", "HEAD^{tree}", "-p", fork, "-m", "squashed"], check=False, env=env
         ).stdout.strip()
-        tips = [squash] if squash else []
-        # `git cherry` leaves merge commits out, and one may hold work of its own.
+        if squash and _patches_in_base(git, base, squash, env):
+            return True
+        # Merge commits have no patch to compare, and one may hold work of its own.
         merges = run([*git, "rev-list", "--merges", "--count", f"{base}..HEAD"], check=False)
-        if merges.stdout.strip() == "0":
-            tips.append("HEAD")
-        for tip in tips:
-            r = run([*git, "cherry", base, tip], check=False, timeout=60, env=env)
-            lines = r.stdout.splitlines()
-            if r.returncode == 0 and lines and all(line.startswith("- ") for line in lines):
-                return True
-    return False
+        return merges.stdout.strip() == "0" and _patches_in_base(git, base, "HEAD", env)
+
+
+def _patches_in_base(git: list[str], base: str, tip: str, env: dict[str, str]) -> bool:
+    """Whether every commit that only tip has makes the same change as one that only base
+    has. git finds the pairs quickly but ignores whitespace, which can be all that two
+    versions of a Python file differ in, so each pair is compared again to the letter."""
+    ours = run([*git, "rev-list", f"{base}..{tip}"], check=False, timeout=60, env=env)
+    marked = run(
+        [*git, "rev-list", "--no-merges", "--cherry-mark", f"{base}...{tip}"],
+        check=False,
+        timeout=60,
+        env=env,
+    )
+    mine = set(ours.stdout.split())
+    pairs = {line[1:] for line in marked.stdout.splitlines() if line.startswith("=")}
+    if ours.returncode or marked.returncode or not mine or not mine <= pairs:
+        return False
+    ids = _exact_patch_ids(git, pairs, env)
+    in_base = {ids[c] for c in pairs - mine if c in ids}
+    return all(c in ids and ids[c] in in_base for c in mine)
+
+
+def _exact_patch_ids(git: list[str], commits: set[str], env: dict[str, str]) -> dict[str, str]:
+    """A digest of the change of each commit that is the same only if every character is.
+    Empty if git is older than 2.39, so that nothing passes for the same."""
+    full = {**os.environ, **env}
+    patches = subprocess.run(
+        [*git, "diff-tree", "-p", "--stdin"],
+        input="".join(f"{c}\n" for c in commits).encode(),
+        capture_output=True,
+        timeout=60,
+        env=full,
+    )
+    digests = subprocess.run(
+        [*git, "patch-id", "--verbatim"],
+        input=patches.stdout,
+        capture_output=True,
+        timeout=60,
+        env=full,
+    )
+    if patches.returncode or digests.returncode:
+        return {}
+    rows = [line.split() for line in digests.stdout.decode().splitlines()]
+    return {commit: digest for digest, commit in rows}
 
 
 def inspect_worktrees(
@@ -1205,7 +1252,13 @@ def marker_for(folder: Path, linked: Iterable[tuple[Path, Worktree]]) -> str | N
 
 def git_remove_worktree(st: WorktreeState, res: Result) -> bool:
     """Let git remove the worktree. Without --force it refuses one that has changed."""
-    r = run(["git", "-C", str(st.repo), "worktree", "remove", str(st.tree.path)], check=False)
+    cmd = ["git", "-C", str(st.repo), "worktree", "remove", str(st.tree.path)]
+    try:
+        r = run(cmd, check=False, timeout=3600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        res.skipped += 1
+        res.fail(f"{st.tree.path} may be removed in part: {exc}")
+        return False
     if r.returncode != 0:
         res.skipped += 1
         res.fail(f"git refused {st.tree.path}: {r.stderr.strip()}")
@@ -1266,42 +1319,84 @@ def measure(paths: list[Path], timeout: float = 30) -> dict[Path, int | None]:
         return dict(zip(paths, pool.map(lambda p: du_bytes(p, timeout), paths), strict=True))
 
 
-# Ignored files that are hand-made or hold state, however many worktrees have a copy.
+# Names of what is hand-made, secret or the state of a tool, however many worktrees have it.
 NEVER_SUGGESTED = (
-    *(".env*", ".dev.vars*", ".npmrc", ".netrc", ".wrangler"),
-    *("*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*"),
-    *("*secret*", "*credential*", "*token*", "*.db", "*.sqlite*"),
+    *(".env*", ".dev.vars*", ".npmrc", ".pypirc", ".netrc", ".pgpass", ".htpasswd"),
+    *(".ssh", ".aws", ".gnupg", "id_rsa*", "id_ed25519*", "*.pem", "*.key", "*.p12", "*.pfx"),
+    *("*.jks", "*.keystore", "*.kdbx"),
+    *("*.db", "*.db-*", "*.sqlite*", "*.tfstate*", ".terraform", ".wrangler", ".vercel"),
+    *(".git", ".claude", ".codex", ".cursor", ".gemini", ".worktrees", "*.local", "*.local.*"),
 )
+# As a word of its own: a page can be about a secretariat.
+SECRET_WORD = re.compile(r"(?:^|[._-])(?:secret|credential|token)s?(?:[._]|$)")
 SHARED_BY = 3  # a path that so many worktrees of one repo have is likely build output
 
 
-def ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
-    """The ignored paths that hold worktrees back, as rules to declare them, with the
-    number of worktrees each holds back. Paths that may be secrets or state are left
-    out, and so are those that a rule would read as a pattern."""
-    counts: collections.Counter[str] = collections.Counter()
+def _is_precious(name: str) -> bool:
+    name = name.lower()
+    return bool(SECRET_WORD.search(name)) or any(
+        fnmatch.fnmatchcase(name, g) for g in NEVER_SUGGESTED
+    )
+
+
+def _ignored_paths(states: Iterable[WorktreeState]) -> dict[str, list[Path]]:
+    """The ignored paths that hold worktrees back, by the rule that would declare them,
+    most frequent first. Names of what may be precious are left out, and so are those that
+    a rule would read as a pattern."""
+    found: dict[str, list[Path]] = {}
     for st in states:
         for blocker in st.blockers:
             entry = blocker.removeprefix(IGNORED_DATA)
             if entry == blocker or re.search(r"[*?\[:]", entry) or not entry.isprintable():
                 continue
-            parts = entry.lower().split("/")
-            if not any(fnmatch.fnmatchcase(p, g) for p in parts for g in NEVER_SUGGESTED):
-                counts[f"{tilde(st.repo)}:{entry}"] += 1
-    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            if not any(_is_precious(part) for part in entry.split("/")):
+                found.setdefault(f"{tilde(st.repo)}:{entry}", []).append(st.tree.path / entry)
+    return dict(sorted(found.items(), key=lambda kv: (-len(kv[1]), kv[0])))
 
 
-def print_disposable_rules(held: list[tuple[str, int]]) -> None:
+def ignored_blockers(states: Iterable[WorktreeState]) -> list[tuple[str, int]]:
+    """Each such rule and how many worktrees it would help. That is what blocks, not what
+    is safe to lose: print_disposable_rules looks inside before it suggests one."""
+    return [(rule, len(paths)) for rule, paths in _ignored_paths(states).items()]
+
+
+def _precious_inside(path: Path) -> str:
+    """The first thing under path that no build writes, or that cannot be read; "" if
+    there is none."""
+    if path.is_symlink() or path.is_file():  # only the link goes with the worktree
+        return ""
+    unreadable: list[OSError] = []
+    for folder, dirs, files in os.walk(path, onerror=unreadable.append):
+        if found := next(filter(_is_precious, [*dirs, *files]), None):
+            return str(Path(folder, found).relative_to(path.parent))
+        if unreadable:
+            break
+    return f"{unreadable[0].filename} cannot be read" if unreadable else ""
+
+
+def print_disposable_rules(held: dict[str, list[Path]]) -> None:
     """A worktree_disposable setting for the config file. It keeps the rules in force,
-    and leaves out what too few worktrees share to look generated."""
-    shared = [(rule, n) for rule, n in held if n >= SHARED_BY]
+    and leaves out what too few worktrees share to look generated and what holds
+    something precious in any of them."""
+    shared = {rule: paths for rule, paths in held.items() if len(paths) >= SHARED_BY}
+    left_out = {}
+    print("# Likely build output, going by its name, its contents and how many worktrees have it.")
     print("# Keep only what a build can write again: removing a worktree deletes these files.")
     print("worktree_disposable = [")
     for rule in CFG.worktree_disposable:
         print(f"  {json.dumps(rule, ensure_ascii=False)},")
-    for rule, n in shared:
-        print(f"  {json.dumps(rule, ensure_ascii=False)},  # in {n} worktrees")
+    with concurrent.futures.ThreadPoolExecutor(WALK_THREADS) as pool:
+        looks = {rule: pool.map(_precious_inside, paths) for rule, paths in shared.items()}
+        for rule, look in looks.items():
+            if found := next(filter(None, look), ""):
+                left_out[rule] = found
+            else:
+                print(
+                    f"  {json.dumps(rule, ensure_ascii=False)},  # in {len(shared[rule])} worktrees"
+                )
     print("]")
+    for rule, found in left_out.items():
+        print(f"# left out: {json.dumps(rule, ensure_ascii=False)} has {json.dumps(found)}")
     if rare := len(held) - len(shared):
         print(
             f"# {rare} more paths are in fewer than {SHARED_BY} worktrees of a repository and may "
@@ -1366,7 +1461,7 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
         return code
     res.print_problems()
     if args.rules:
-        print_disposable_rules(held)
+        print_disposable_rules(_ignored_paths([*states, *inside.values()]))
         return code
     if states:
         summary = ", ".join(f"{n} {v}" for v, n in sorted(counts.items()))
@@ -1506,22 +1601,28 @@ def cmd_remove(args: argparse.Namespace) -> int:
             print("error: a worktree sweep is running; try again when it is done", file=sys.stderr)
             return 1
         workers = WALK_THREADS if args.dry_run else 1
-        for seen in inspect_worktrees(res, chosen, idle_days, workers=workers):
-            st = _without(seen, args.discard)
-            if st.verdict != "removable":
-                kept.append((st, st.verdict))
-            elif not (st.merged_into or args.unmerged):
-                kept.append((st, "unmerged"))
-            elif args.dry_run or git_remove_worktree(st, res):
-                done.append(st)
-                res.take(st.tree.path)
-                if not args.dry_run:  # a large checkout takes a while
-                    log(f"removed {st.tree.path} (branch {st.tree.branch} kept)")
-            else:
-                kept.append((st, "git refused"))
+        try:
+            for seen in inspect_worktrees(res, chosen, idle_days, workers=workers):
+                st = _without(seen, args.discard)
+                if st.verdict != "removable":
+                    kept.append((st, st.verdict))
+                elif not (st.merged_into or args.unmerged):
+                    kept.append((st, "unmerged"))
+                elif args.dry_run or git_remove_worktree(st, res):
+                    done.append(st)
+                    res.take(st.tree.path)
+                    if not args.dry_run:  # a large checkout takes a while
+                        log(f"removed {st.tree.path} (branch {st.tree.branch} kept)")
+                else:
+                    kept.append((st, "not removed"))
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            # What is gone by now must still be told and recorded.
+            seen_all = f"{len(done) + len(kept)} of {len(chosen)}"
+            res.fail(f"stopped after {seen_all} worktrees: {exc}")
         if not args.dry_run:
             for repo in {st.repo for st in done}:
-                run(["git", "-C", str(repo), "worktree", "prune"], check=False)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    run(["git", "-C", str(repo), "worktree", "prune"], check=False)
     after = free_bytes()
     sizes = measure(res.targets) if args.dry_run else {}
     if not args.dry_run:
@@ -1576,9 +1677,8 @@ def print_remove_hints(
         print("next: the same command without --dry-run removes them")
     if held:
         print(
-            f"next: {len(held)} ignored paths hold worktrees back, most often {held[0][0]} "
-            f"({held[0][1]}); declare the generated ones (`diskguard worktrees --rules`), or "
-            "drop one this time with --discard PATH"
+            f"next: {len(held)} ignored paths hold worktrees back; `diskguard worktrees --rules` "
+            "prints those that look generated, to declare them or to drop one with --discard"
         )
     if reasons["recent"]:
         print(f"next: {reasons['recent']} idle for less than {idle_days:g} days; see --idle-days")
@@ -1842,29 +1942,74 @@ def scheduled_commands(failures: list[str]) -> str:
     return re.sub(r"(?<![\w/.])~/", lambda _: f"{HOME}/", text)
 
 
+# Programs that only start another one and wait for it.
+LAUNCHERS = {
+    *("sh", "bash", "zsh", "dash", "ksh", "fish", "env", "sudo", "doas", "nice", "nohup"),
+    *("time", "timeout", "gtimeout", "caffeinate", "setsid", "xargs", "uv", "uvx", "pipx"),
+}
+
+
+def _own_invocation(processes: dict[int, tuple[int, str]]) -> set[int]:
+    """This process and the shells and launchers it was started through, given the parent
+    and command line of every process. `diskguard remove /x`, and the `zsh -c` an agent
+    wraps it in, name /x without using it. The first ancestor of another kind, such as an
+    editor or an agent told to work on /x, still counts, and so does all beyond it."""
+    own = {os.getpid()}
+    pid = os.getppid()
+    while pid in processes and pid not in own:
+        parent, command = processes[pid]
+        program = command.split(" ", 1)[0].removeprefix("-").rpartition("/")[2]
+        if program not in LAUNCHERS:
+            break
+        own.add(pid)
+        pid = parent
+    return own
+
+
+def _all_processes() -> tuple[dict[int, tuple[int, str]], list[str]]:
+    """The parent and command line of every visible process by its id, and what else the
+    listing says."""
+    processes: dict[int, tuple[int, str]] = {}
+    rest: list[str] = []
+    if IS_MACOS:
+        for line in _ps("-axww", "pid=,ppid=,command=").splitlines():
+            if row := re.match(r" *(\d+) +(\d+) (.*)", line):
+                processes[int(row[1])] = int(row[2]), row[3]
+            else:  # the rest of a command line with a line break in it
+                rest.append(line)
+        return processes, rest
+    for folder in PROC.glob("[0-9]*"):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            command = os.fsdecode((folder / "cmdline").read_bytes().replace(b"\0", b" "))
+            # "pid (name) state ppid ...", and the name may hold spaces and brackets.
+            parent = int(
+                (folder / "stat").read_text(errors="replace").rpartition(")")[2].split()[1]
+            )
+            processes[int(folder.name)] = parent, command
+    return processes, rest
+
+
+def _ps(flags: str, columns: str) -> str:
+    r = _process_table(["ps", flags, "-o", columns], timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"ps failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
+    return r.stdout
+
+
 def process_commands() -> str:
-    """Command lines of all visible processes. A program started as
-    /x/.venv/bin/python from another folder may hold nothing under .venv open:
+    """Command lines of all visible processes but this invocation of diskguard. A program
+    started as /x/.venv/bin/python from another folder may hold nothing under .venv open:
     that path is a link to an interpreter elsewhere. The Pythons of Homebrew and
     python.org even replace it on their command line, and leave it only in the
     variable __PYVENV_LAUNCHER__, which they add at the end of their environment."""
-    if IS_MACOS:
-        outputs = []
-        for flags in ("-axww", "-axwwE"):  # -E adds the environment
-            r = _process_table(["ps", flags, "-o", "command="], timeout=60)
-            if r.returncode != 0:
-                raise RuntimeError(f"ps failed (exit {r.returncode}): {r.stderr.strip()[:200]}")
-            outputs.append(r.stdout)
-        commands, with_environment = outputs
+    processes, lines = _all_processes()
+    if not any(command for _, command in processes.values()):  # at minimum our own
+        raise RuntimeError("the list of processes has no command lines")
+    own = _own_invocation(processes)
+    lines += [command for pid, (_, command) in processes.items() if pid not in own]
+    if IS_MACOS:  # -E adds the environment
         # Only that variable, because others such as PWD do not tell what is in use.
-        launchers = re.findall(r"__PYVENV_LAUNCHER__=(.*)", with_environment)
-        return "\n".join([commands, *launchers])
-    lines = []
-    for path in PROC.glob("[0-9]*/cmdline"):
-        with contextlib.suppress(OSError):
-            lines.append(os.fsdecode(path.read_bytes().replace(b"\0", b" ")))
-    if not any(lines):  # at minimum our own process has a command line
-        raise RuntimeError(f"{PROC} lists no command lines")
+        lines += re.findall(r"__PYVENV_LAUNCHER__=(.*)", _ps("-axwwE", "command="))
     return "\n".join(lines)
 
 

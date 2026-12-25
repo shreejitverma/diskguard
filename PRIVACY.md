@@ -37,7 +37,7 @@ You can revoke access at any time at https://myaccount.google.com/permissions an
 
 ## Local records
 
-diskguard keeps a manifest of your archives in `~/.local/share/diskguard/manifest.jsonl` (mirrored to your own remote), a history of sweeps beside it, and logs in `~/Library/Logs/diskguard/` (`~/.local/state/diskguard/` on Linux).
+diskguard keeps a manifest of your archives in `~/.local/share/diskguard/manifest.jsonl` (mirrored to your own remote), a history of sweeps and `diskguard remove` runs beside it, and logs in `~/Library/Logs/diskguard/` (`~/.local/state/diskguard/` on Linux).
 They contain file and folder names, and stay under your control.
 
 ## Contact

@@ -61,7 +61,7 @@ diskguard worktrees --rules        # the generated paths that hold worktrees bac
 diskguard models [--idle-days N]   # local model weights by size and last use
 diskguard candidates               # repos idle >= 90 days, downloads unused >= 60 days
 diskguard archives [--verify]      # what is archived; --verify checks every MD5 on the remote
-diskguard history [--days N]       # what sweeps reclaimed, and how often each failed
+diskguard history [--days N]       # what sweeps and `remove` reclaimed, and how often each failed
 diskguard doctor                   # is diskguard itself healthy? exits 1 if not
 diskguard config                   # effective configuration
 ```
@@ -83,7 +83,7 @@ Exit codes: 0 success, 1 something failed or is unhealthy, 2 wrong usage or conf
 ## For agents and scripts
 
 Text output is tab-separated with a summary line first and a `next:` hint last, so it reads well for people and for agents.
-`--json` on any read-only command except `config`, and on `sweep` and `remove`, prints one document to stdout and sends progress to stderr:
+`--json` on any read-only command except `config` and `worktrees --rules`, and on `sweep` and `remove`, prints one document to stdout and sends progress to stderr:
 
 ```sh
 diskguard status --json | jq '.free_bytes, .low, .failing_sweeps'
@@ -140,7 +140,7 @@ When in doubt, diskguard keeps the data and says why.
 - **In-use checks** read every process you can see (`lsof` on macOS, `/proc` on Linux). If that fails, the sweep fails; it never assumes that nothing is in use.
   On macOS, paths are compared as they are stored on disk and job and command texts in any letter case, so `~/projects` in your config protects what runs in `~/Projects`.
   A folder that cannot be located on disk, or whose name the process list does not print reliably (control characters, and on macOS some emoji), is kept.
-  In a container or WSL, outside processes are invisible, so every sweep and `archive`, dry runs included, refuse to run there unless you set `allow_container = true`.
+  In a container or WSL, outside processes are invisible, so every sweep, `remove` and `archive`, dry runs included, refuse to run there unless you set `allow_container = true`.
   Processes of other users are invisible to an unprivileged user, so do not point `scan_roots` at folders that other accounts work in.
 - **Failures are loud.** A step that fails makes the run exit 1, shows in `diskguard status`, and when it repeats, sends a desktop notification and turns `diskguard doctor` unhealthy.
   `doctor` also notices jobs that stopped running, one sweep at a time.
@@ -184,6 +184,7 @@ Any rclone remote that reports an MD5 for streamed uploads works; diskguard refu
 | `daily` | 03:30 (caught up later if missed) | full sweep, then a notification if still below `low_space_gib` |
 
 Each sweep takes its own lock, so overlapping jobs never run the same sweep twice.
+Except with `--dry-run`, `diskguard remove` takes the lock of the worktree sweep, and exits 1 without removing anything while that sweep runs.
 Logs are in `~/Library/Logs/diskguard/` on macOS and `~/.local/state/diskguard/` on Linux; `diskguard.log` is the combined history, and each log is rotated at 5 MiB.
 
 **macOS.**
@@ -209,7 +210,7 @@ Unknown keys, wrong types and relative paths are errors, never silently ignored,
 | `low_space_gib` | 80 | notification and `--if-below` threshold |
 | `partial_download_idle_days` | 3 | idle threshold for abandoned model downloads |
 | `worktree_disposable` | none | ignored output that is safe to lose; see below |
-| `allow_container` | false | sweep and archive inside a container or WSL |
+| `allow_container` | false | sweep, remove and archive inside a container or WSL |
 | `scan_roots` | existing of `~/github`, `~/code`, `~/src`, `~/projects`, `~/dev`, `~/Developer`, `~/repos` | where repos live (two levels deep) |
 | `agent_worktree_markers` | see Safety model | path fragments that identify agent worktrees |
 | `worktree_idle_days`, `artifact_idle_days`, `derived_data_idle_days` | 3, 21, 21 | idle thresholds |
@@ -273,7 +274,7 @@ A rule covers everything beneath the path.
 The first folder must be spelled out; after it, `*` matches within one folder name.
 Without a repo path, the rule applies to the worktrees of every repo, so give one unless the name is always generated.
 It applies only to files that git ignores in worktrees, never to tracked or untracked work, both in sweeps of agent worktrees and in `diskguard remove`.
-Rules come only from your own config; a repository cannot declare its files disposable.
+Rules come only from your own config or `--discard`; a repository cannot declare its files disposable.
 
 Environment overrides: `DISKGUARD_REMOTE`, `DISKGUARD_REMOTE_ROOT`, `DISKGUARD_STATE`, `DISKGUARD_LOW_SPACE_GIB`.
 `diskguard install` copies these and `DISKGUARD_CONFIG` into the scheduled jobs, so run it again after changing one.

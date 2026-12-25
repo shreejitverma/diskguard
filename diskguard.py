@@ -7,7 +7,7 @@ Look (read-only):
   worktrees   Git worktrees: which are merged, which are safe to remove, and why not.
   models      Local model weights by store, size and last use.
   candidates  Cold repos and downloads worth archiving.
-  history     What scheduled and manual sweeps reclaimed.
+  history     What sweeps, scheduled or manual, and `remove` reclaimed.
   doctor      Whether diskguard itself is healthy; exits 1 if not.
 
 Act:
@@ -18,8 +18,8 @@ Act:
   restore     Bring an archive back, MD5-verified before it appears.
   install     Schedule sweeps.
 
-Read-only commands except `config`, and `sweep` and `remove`, take --json for a
-stable machine-readable form.
+Read-only commands except `config` and `worktrees --rules`, and `sweep` and
+`remove`, take --json for a stable machine-readable form.
 """
 
 from __future__ import annotations
@@ -4052,8 +4052,8 @@ CONFIG_TEMPLATE = """# diskguard configuration. Every key is optional; defaults 
 # scan_roots = ["~/github"]         # where your repos live (searched two levels deep)
 # agent_worktree_markers = ["/.claude/worktrees/", "/.codex/worktrees/", "/.cursor/worktrees/", \
 "/.gemini/worktrees/", "/.worktrees/", "/conductor/workspaces/"]
-# Gitignored output that is safe to lose with an idle agent worktree, as
-# "[<repo path>:]<path from the worktree root>". `diskguard worktrees` suggests entries.
+# Gitignored output that is safe to lose when a sweep or `diskguard remove` takes a worktree, as
+# "[<repo path>:]<path from the worktree root>". `diskguard worktrees --rules` suggests entries.
 # worktree_disposable = ["~/github/mysite:public/data", "build"]
 # allow_container = false           # sweep in a container, where outside processes are invisible
 # sweeps = ["chrome", "worktrees", "treehouse", "artifacts", "partials", "xcode", "caches"]

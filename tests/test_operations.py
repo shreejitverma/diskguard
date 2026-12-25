@@ -16,20 +16,20 @@ from typing import Any
 import pytest
 
 import diskguard as dg
-from conftest import OLD, add_worktree, age, backdate_worktree, fake_tool, git, make_repo
+from conftest import (
+    OLD,
+    add_worktree,
+    age,
+    backdate_worktree,
+    fake_tool,
+    git,
+    make_repo,
+    run_json,
+)
 
 needs_pipeline = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("tar", "zstd", "rclone")), reason="needs tar, zstd, rclone"
 )
-
-
-def run_json(capsys: pytest.CaptureFixture[str], *argv: str, code: int = 0) -> dict[str, Any]:
-    capsys.readouterr()
-    assert dg.main([*argv, "--json"]) == code
-    doc = json.loads(capsys.readouterr().out)
-    assert doc["schema_version"] == 1
-    assert doc["command"] == argv[0]
-    return doc
 
 
 def fake_sweeps(monkeypatch: pytest.MonkeyPatch, **results: dg.Result) -> None:
@@ -157,7 +157,8 @@ def test_worktrees_json_lists_every_blocker(env: Path, capsys: pytest.CaptureFix
     assert row["bytes"] > 0
 
     assert dg.main(["worktrees"]) == 0
-    assert "worktree_disposable = [" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "github/r:out (1)" in out and "diskguard worktrees --rules" in out
 
 
 def test_worktrees_outside_the_agent_folders_are_listed_and_never_swept(

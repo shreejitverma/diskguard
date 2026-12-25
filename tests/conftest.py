@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -107,3 +109,12 @@ def backdate_worktree(wt: Path, ts: float = OLD) -> None:
     gitdir = Path((wt / ".git").read_text().split(":", 1)[1].strip())
     for p in (gitdir / "HEAD", gitdir / "logs/HEAD", wt):
         os.utime(p, (ts, ts))
+
+
+def run_json(capsys: pytest.CaptureFixture[str], *argv: str, code: int = 0) -> dict[str, Any]:
+    capsys.readouterr()
+    assert dg.main([*argv, "--json"]) == code
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["schema_version"] == 1
+    assert doc["command"] == argv[0]
+    return doc

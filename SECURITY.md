@@ -10,7 +10,7 @@ Include the output of `diskguard doctor` and the smallest directory layout that 
 
 ## In scope
 
-- Any input that makes a sweep remove data the safety model in the README says it keeps.
+- Any input that makes a sweep or `diskguard remove` delete data the safety model in the README says it keeps.
 - Any way for the contents of a repository, archive or file name to run a command or widen what is deleted.
 - An archive reported as verified that cannot be restored byte for byte.
 
